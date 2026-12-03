@@ -1,0 +1,1319 @@
+<!doctype html>
+<!-- PROTOTYPE - NOT FOR PRODUCTION -->
+<!-- Question: ¿Dan ganas de empezar otra partida después de gastar el Elo? -->
+<!-- Date: 2026-12-03 -->
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RodrIDLE</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { font-variant-numeric: tabular-nums; }
+  canvas { display: block; margin: 0 auto; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+// PROTOTYPE - NOT FOR PRODUCTION
+// Question: ¿Dan ganas de empezar otra partida después de gastar el Elo?
+// Date: 2026-12-03
+// TODO EL BALANCE VIVE AQUÍ. CONFIG = valores sueltos ajustables (value, min, max, step),
+// DATA = tablas (piezas, enemigos, mejoras, misiones, progresión). Ver BALANCE.md.
+const v = (value, min, max, step) => ({ value, min, max, step });
+
+window.CONFIG = {
+  seed: 1,
+  volume: v(0.35, 0, 1, 0.05),
+  // Rey
+  king_range: v(2.0, 1, 4, 0.1),          // casillas
+  start_gold: v(25, 0, 200, 5),
+  // Oleadas
+  first_wave_delay: v(4, 1, 15, 1),       // s tras colocar la primera pieza
+  wave_break: v(4, 1, 15, 1),             // s entre oleadas
+  wave_base_count: v(4, 2, 20, 1),
+  wave_count_step: v(2, 0, 8, 1),         // enemigos extra por oleada
+  wave_count_max: v(45, 10, 90, 1),
+  spawn_gap: v(1.3, 0.3, 3, 0.1),         // s entre apariciones (oleada 1)
+  spawn_gap_min: v(0.4, 0.1, 1, 0.05),
+  hp_growth: v(1.34, 1.05, 1.8, 0.01),    // vida enemiga x por oleada (hasta hp_knee)
+  hp_knee: v(6, 2, 24, 1),
+  hp_growth_late: v(1.08, 1.02, 1.5, 0.01), // vida enemiga x por oleada (después)
+  speed_growth: v(0.025, 0, 0.1, 0.005),  // velocidad + por oleada
+  speed_cap: v(1.7, 1, 3, 0.1),
+  atk_growth: v(0.07, 0, 0.4, 0.01),      // daño enemigo + por oleada
+  gold_growth: v(0.08, 0, 0.5, 0.01),     // oro por baja + por oleada
+  wave_gold_base: v(6, 0, 40, 1),
+  wave_gold_step: v(2, 0, 10, 1),
+  // Jaque
+  jaque_unlock_wave: v(2, 1, 10, 1),
+  jaque_cooldown: v(20, 5, 60, 1),
+  jaque_stun: v(3, 0.5, 8, 0.5),
+  jaque_dmg_king: v(3, 0, 10, 0.5),       // x daño del Rey
+  jaque_dmg_wave: v(3, 0, 20, 1),         // + por oleada
+  // Coronación
+  crown_level: v(5, 2, 15, 1),            // nivel de peón requerido
+  crown_cost: v(0.6, 0, 2, 0.05),         // x precio base de la pieza destino
+  crown_keep: v(0.6, 0, 1, 0.05),         // fracción de Daño y Velocidad conservada
+  crown_keep_special: v(0.5, 0, 1, 0.05),
+  // Elo y XP
+  elo_wave: v(2.5, 0.5, 8, 0.1),          // Elo = elo_wave*oleada^2 + elo_gold*oro
+  elo_gold: v(0.15, 0, 1, 0.01),
+  xp_wave: v(1.2, 0, 5, 0.1),
+  xp_kills: v(0.1, 0, 1, 0.01),
+  xp_level_base: v(20, 5, 100, 1),
+  xp_level_step: v(15, 0, 60, 1),
+  level_gold: v(1, 0, 5, 1),              // oro inicial extra por nivel de cuenta
+};
+
+window.DATA = {
+  // Mejoras del Rey (oro, por partida). costs = primeros precios fijos; luego x growth.
+  king: {
+    damage: { tab: 'atk', base: 3,    step: 1,    max: 60, cost: 10, growth: 1.12, fmt: 'int' },
+    speed:  { tab: 'atk', base: 1.0,  step: 0.12, max: 30, costs: [5, 14, 20], growth: 1.3, fmt: 'dec' },
+    crit:   { tab: 'atk', base: 0,    step: 0.03, max: 20, cost: 4,  growth: 1.4, fmt: 'pct' },
+    factor: { tab: 'atk', base: 1.2,  step: 0.15, max: 20, cost: 10, growth: 1.35, fmt: 'mult' },
+    hp:     { tab: 'def', base: 10,   step: 4,    max: 60, cost: 10, growth: 1.18, fmt: 'int' },
+    regen:  { tab: 'def', base: 0,    step: 0.15, max: 30, cost: 5,  growth: 1.3, fmt: 'ps' },
+  },
+  // Piezas blancas. interval en s; pattern en [dx,dy]; line = rayo que atraviesa.
+  pieceOrder: ['pawn', 'knight', 'bishop', 'rook', 'queen'],
+  pieces: {
+    pawn:   { cost: 15,  growth: 1.35, dmg: 2,   interval: 0.9, kind: 'step',
+              pattern: [[1,0],[1,1],[0,1],[-1,1],[-1,0],[-1,-1],[0,-1],[1,-1]] },
+    knight: { cost: 40,  growth: 1.4,  dmg: 4.5, interval: 1.5, kind: 'jump', radius: 0.8,
+              pattern: [[1,2],[2,1],[2,-1],[1,-2],[-1,-2],[-2,-1],[-2,1],[-1,2]] },
+    bishop: { cost: 55,  growth: 1.4,  dmg: 3.5, interval: 1.6, kind: 'line',
+              pattern: [[1,1],[-1,1],[-1,-1],[1,-1]] },
+    rook:   { cost: 70,  growth: 1.4,  dmg: 4,   interval: 1.6, kind: 'line',
+              pattern: [[1,0],[0,1],[-1,0],[0,-1]] },
+    queen:  { cost: 160, growth: 1.5,  dmg: 7,   interval: 1.3, kind: 'line',
+              pattern: [[1,0],[1,1],[0,1],[-1,1],[-1,0],[-1,-1],[0,-1],[1,-1]] },
+  },
+  // Mejoras por pieza individual (oro). coste = precioBase*cost * growth^nivel
+  pieceUp: {
+    dmg:     { cost: 0.6, growth: 1.35, step: 0.4,  max: 25 },  // +40 % del daño base
+    speed:   { cost: 0.5, growth: 1.45, step: 0.12, max: 15 },  // +12 % ataques/s
+    special: { cost: 0.7, growth: 1.5,  max: 10 },
+  },
+  special: {
+    pawn:   { per: 0.5 },   // Botín: oro extra por baja
+    knight: { per: 0.08 },  // Galope: +radio del impacto (casillas)
+    bishop: { per: 0.2 },   // Diagonal bendita: +daño del rayo
+    rook:   { per: 0.07 },  // Asedio: +daño por casilla recorrida
+    queen:  { per: 0.05 },  // Majestad: frena a los golpeados (1,2 s)
+  },
+  // Enemigos: hp base, velocidad (casillas/s), daño por golpe, cadencia, oro
+  enemies: {
+    pawn:   { hp: 6,   speed: 0.46, atk: 1,   every: 1.2, gold: 2.5,   size: 0.62 },
+    knight: { hp: 9,   speed: 0.65, atk: 1.2, every: 1.2, gold: 2.5,   size: 0.70, jumpEvery: 2.8, jumpLen: 1.1, from: 3 },
+    bishop: { hp: 11,  speed: 0.52, atk: 1.4, every: 1.3, gold: 2.5,   size: 0.72, from: 4 },
+    rook:   { hp: 28,  speed: 0.30, atk: 3,   every: 1.8, gold: 5,  size: 0.78, from: 6 },
+    queen:  { hp: 42,  speed: 0.34, atk: 3,   every: 1.5, gold: 15,  size: 1.0, boss: true },
+    king:   { hp: 80, speed: 0.26, atk: 5,   every: 1.6, gold: 40, size: 1.12, boss: true },
+  },
+  mix: { pawn: 10, knight: 3, bishop: 3, rook: 2 },
+  bossEvery: 4,           // cada 4 oleadas un jefe
+  worlds: [ { id: 'apertura', last: 8 }, { id: 'medio', last: 16 }, { id: 'final', last: 24 } ],
+  growth: [ { wave: 4, size: 6 }, { wave: 8, size: 7 }, { wave: 12, size: 8 } ],
+  missions: [
+    { type: 'place', n: 1, reward: 6 }, { type: 'speed', n: 3, reward: 10 }, { type: 'kills', n: 15, reward: 10 },
+    { type: 'place', n: 3, reward: 12 }, { type: 'buys', n: 15, reward: 20 }, { type: 'pieceUp', n: 5, reward: 15 },
+    { type: 'jaque', n: 2, reward: 12 }, { type: 'crown', n: 1, reward: 20 }, { type: 'wave', n: 6, reward: 20 },
+    { type: 'kills', n: 80, reward: 30 }, { type: 'place', n: 8, reward: 30 }, { type: 'buys', n: 50, reward: 45 },
+    { type: 'wave', n: 10, reward: 50 }, { type: 'kills', n: 250, reward: 75 }, { type: 'wave', n: 16, reward: 125 },
+  ],
+  // Mejoras permanentes (Elo)
+  research: {
+    damage: { cost: 30, growth: 1.5, step: 1,    max: 20 },
+    speed:  { cost: 30, growth: 1.5, step: 0.08, max: 15 },
+    crit:   { cost: 50, growth: 1.6, step: 0.03, max: 10 },
+    factor: { cost: 40, growth: 1.5, step: 0.1,  max: 10 },
+  },
+  unlocks: { knight: 60, bishop: 150, rook: 320, queen: 750 },
+  boardCosts: [120, 400, 900],   // 6x6, 7x7, 8x8
+  openings: {
+    gambito:  { costs: [40, 90, 200],  per: 25 },   // oro inicial
+    siciliana:{ costs: [70, 220],      per: 1 },    // peones ya colocados
+    espanola: { costs: [60, 140, 300], per: 2 },    // niveles de Daño gratis
+    francesa: { costs: [45, 100, 220], per: 6 },    // vida del Rey
+    inglesa:  { costs: [100, 260, 600], per: 0.1 }, // +oro por bajas
+  },
+  locked: {
+    shop:    { type: 'level', n: 5 },
+    quests:  { type: 'record', n: 8 },
+    combat:  { type: 'record', n: 16 },
+    potions: { type: 'level', n: 8 },
+    runes:   { type: 'spent', n: 2000 },
+    gear:    { type: 'pieces', n: 4 },
+  },
+};
+
+</script>
+<script>
+// PROTOTYPE - NOT FOR PRODUCTION
+// Textos de interfaz. Para otro idioma, copiar el bloque "es" y cambiar window.LANG.
+window.LANG = 'es';
+window.I18N = {
+  es: {
+    title: 'RodrIDLE', subtitle: 'Defiende al Rey. El oro se va, el Elo se queda.',
+    play: 'Jugar', perm: 'Mejoras permanentes', wipe: 'Borrar progreso', wipeSure: '¿Seguro? Pulsa otra vez',
+    rule: 'El oro se reinicia en cada partida. El Elo es permanente.',
+    controls1: 'Ratón o táctil · 1/2 Ataque/Defensa · Z X C V B comprar pieza · flechas + Enter colocar',
+    controls2: 'Q W E mejorar pieza · Espacio mejorar la elegida · J Jaque · N llamar oleada · F velocidad · P pausa · M sonido',
+    record: 'Mejor marca: oleada {n}', level: 'Nivel {n}', elo: 'Elo', gold: 'Oro',
+    wave: 'Oleada {n}', nextWave: 'Siguiente oleada en {n} s', waitPiece: 'Coloca tu primera pieza',
+    callWave: 'Llamar ya (N)', pause: 'Pausa (P)', speed: 'Velocidad x{n} (F)', soundOn: 'Sonido (M)', soundOff: 'Mudo (M)',
+    paused: 'Partida en pausa', resume: 'Continuar (P)', quit: 'Rendirse',
+    apertura: 'Apertura', medio: 'Medio juego', final: 'Final', endless: 'Prórroga',
+    attack: 'Ataque (1)', defense: 'Defensa (2)', king: 'El Rey', pieces: 'Piezas blancas',
+    damage: 'Daño', aspeed: 'Velocidad de ataque', crit: 'Prob. de crítico', factor: 'Factor de crítico',
+    hp: 'Vida', regen: 'Regeneración', max: 'MÁX', lvl: 'Nv {n}',
+    pawn: 'Peón', knight: 'Caballo', bishop: 'Alfil', rook: 'Torre', queen: 'Dama', kingE: 'Rey negro',
+    pawnD: 'Golpea casillas vecinas', knightD: 'Impacto en área, en L', bishopD: 'Rayo en diagonales',
+    rookD: 'Rayo en filas y columnas', queenD: 'Rayo en las 8 direcciones',
+    locked: 'Bloqueada: Elo', pickTile: 'Elige una casilla libre', cancel: 'Cancelar (Esc)',
+    pdmg: 'Daño (Q)', pspeed: 'Velocidad (W)',
+    sp_pawn: 'Botín (E)', sp_knight: 'Galope (E)', sp_bishop: 'Diagonal bendita (E)', sp_rook: 'Asedio (E)', sp_queen: 'Majestad (E)',
+    spv_pawn: '+{n} oro por baja', spv_knight: 'radio {n}', spv_bishop: '+{n} % daño', spv_rook: '+{n} % daño/casilla', spv_queen: 'frena {n} %',
+    upBest: 'Mejorar la elegida (Espacio)', holdHint: 'Mantén pulsado para repetir', close: 'Cerrar',
+    crown: 'Coronación', crownNeed: 'Se corona al llegar a nivel {n}', crowned: '¡Coronado!', crownLocked: 'bloqueada',
+    pieceStats: 'Daño {d} · {s} ataques/s',
+    missions: 'Misiones', claim: 'Reclamar', claimed: 'Misiones completadas',
+    m_place: 'Coloca {n} pieza(s)', m_speed: 'Mejora la velocidad del Rey {n} veces', m_kills: 'Elimina {n} enemigos',
+    m_buys: 'Compra {n} mejoras', m_pieceUp: 'Mejora tus piezas {n} veces', m_jaque: 'Usa Jaque {n} veces',
+    m_crown: 'Corona un peón', m_wave: 'Llega a la oleada {n}',
+    jaque: 'JAQUE (J)', jaqueLocked: 'Jaque: oleada {n}', ready: 'Listo',
+    boardGrows: '¡El tablero crece a {n}x{n}!', bossQueen: 'Llega la Dama negra', bossKing: 'Llega el Rey negro',
+    victory: '¡Has ganado la partida completa! Sigue en la prórroga.', waveClear: 'Oleada {n} superada',
+    mate: 'Jaque mate', newRecord: '¡Nueva mejor marca!', sWave: 'Oleada alcanzada', sKills: 'Enemigos eliminados',
+    sGold: 'Oro recolectado', sXp: 'XP ganada', sElo: 'Elo ganado', claimElo: 'Reclamar (Enter)',
+    research: 'Investigación', tPieces: 'Piezas', board: 'Tablero', openings: 'Aperturas',
+    shop: 'Tienda', quests: 'Misiones', combat: 'Combate', potions: 'Pociones', runes: 'Runas', gear: 'Equipo',
+    newRun: 'Nueva partida (Enter)', menu: 'Menú', buy: 'Comprar', owned: 'Desbloqueada', needPrev: 'Antes: {n}',
+    startBoard: 'Tablero inicial {n}x{n}', free: 'casillas libres',
+    r_damage: 'Daño base del Rey +{n}', r_speed: 'Velocidad base +{n}', r_crit: 'Crítico base +{n} %', r_factor: 'Factor crítico base +{n}',
+    gambito: 'Gambito de dama', siciliana: 'Defensa siciliana', espanola: 'Apertura española', francesa: 'Defensa francesa', inglesa: 'Apertura inglesa',
+    o_gambito: '+25 oro inicial por nivel', o_siciliana: 'Un peón ya colocado por nivel', o_espanola: '+2 niveles de Daño gratis',
+    o_francesa: '+6 de vida del Rey', o_inglesa: '+10 % de oro por baja',
+    lock_level: 'Llega al nivel de cuenta {n}', lock_record: 'Alcanza la oleada {n}', lock_spent: 'Gasta {n} de Elo', lock_pieces: 'Desbloquea las {n} piezas',
+    soon: 'Condición cumplida. Llegará en una versión futura.', lockedTab: 'Candado',
+    rotate: 'Gira el dispositivo: se juega en horizontal',
+    n_name: 'Don Peón',
+    t0: '¡Soy Don Peón! El oro se va al perder; el Elo se queda para siempre.',
+    t1: 'Compra un Peón. Es barato y muy leal.',
+    t2: 'Ponlo en una casilla junto al Rey.',
+    t3: 'Ahora mejora el Daño del Rey.',
+    t4: 'Toca tu Peón para ver su panel.',
+    t5: 'Mejora esa pieza. Cada una crece por separado.',
+    t6: 'Al nivel {n} un Peón se corona. ¡Ambición!',
+    tJaque: '¡Jaque listo! Daña y paraliza las líneas del Rey.',
+    tCrown: '¡Tu Peón puede coronarse! Abre su panel.',
+    tMeta: 'Gasta tu Elo aquí. Esto no se pierde nunca.',
+    tMission: '¡Misión cumplida! Reclama tu oro.',
+    tOk: 'Vale',
+  },
+};
+window.t = (k, vars) => {
+  let s = window.I18N[window.LANG][k] ?? k;
+  for (const n in vars || {}) s = s.split('{' + n + '}').join(vars[n]);
+  return s;
+};
+
+</script>
+<script>
+// PROTOTYPE - NOT FOR PRODUCTION
+// Todo el arte, dibujado en Canvas: piezas, iconos y narrador.
+(function () {
+  const INK = '#1b1426';
+  function path(c, pts) { c.beginPath(); pts.forEach((p, i) => i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1])); c.closePath(); }
+  function ball(c, x, y, r) { c.beginPath(); c.arc(x, y, r, 0, 7); }
+  function paint(c) { c.fill(); c.stroke(); }
+  function base(c, w, enemy) {
+    if (enemy) path(c, [[-w, 44], [-w - 4, 32], [-w + 8, 36], [-w / 2, 28], [0, 36], [w / 2, 28], [w - 8, 36], [w + 4, 32], [w, 44]]);
+    else { c.beginPath(); c.roundRect(-w, 30, w * 2, 14, 6); }
+    paint(c);
+  }
+  // Formas en una caja de 100x100 centrada en 0.
+  const SHAPES = {
+    pawn(c, e) {
+      path(c, [[-22, 30], [-10, -4], [10, -4], [22, 30]]); paint(c);
+      c.beginPath(); c.ellipse(0, -4, 19, 6, 0, 0, 7); paint(c);
+      ball(c, 0, -21, 17); paint(c); base(c, 28, e);
+    },
+    knight(c, e) {
+      path(c, [[-20, 31], [-16, 8], [-2, -6], [-14, -2], [-30, 4], [-36, -8], [-18, -28], [-4, -34], [-2, -48], [8, -36], [16, -44], [18, -30], [28, -12], [26, 12], [20, 31]]); paint(c);
+      c.beginPath(); c.moveTo(14, -28); c.quadraticCurveTo(18, -6, 8, 12); c.stroke();
+      base(c, 29, e);
+    },
+    bishop(c, e) {
+      path(c, [[-20, 30], [-8, 8], [8, 8], [20, 30]]); paint(c);
+      c.beginPath(); c.moveTo(0, -40); c.bezierCurveTo(30, -20, 22, 6, 10, 10); c.lineTo(-10, 10); c.bezierCurveTo(-22, 6, -30, -20, 0, -40); paint(c);
+      ball(c, 0, -45, 6); paint(c);
+      c.beginPath(); c.moveTo(12, -26); c.lineTo(-4, -6); c.lineWidth *= 1.7; c.stroke(); c.lineWidth /= 1.7;
+      base(c, 28, e);
+    },
+    rook(c, e) {
+      path(c, [[-22, 30], [-18, -14], [18, -14], [22, 30]]); paint(c);
+      path(c, [[-28, -14], [-28, -40], [-16, -40], [-16, -30], [-6, -30], [-6, -40], [6, -40], [6, -30], [16, -30], [16, -40], [28, -40], [28, -14]]); paint(c);
+      base(c, 32, e);
+    },
+    queen(c, e) {
+      path(c, [[-22, 30], [-14, 2], [14, 2], [22, 30]]); paint(c);
+      path(c, [[-18, 4], [-36, -32], [-16, -16], [-16, -42], [0, -18], [16, -42], [16, -16], [36, -32], [18, 4]]); paint(c);
+      for (const [x, y] of [[-36, -35], [-16, -45], [16, -45], [36, -35], [0, -26]]) { ball(c, x, y, 5); paint(c); }
+      base(c, 31, e);
+    },
+    king(c, e) {
+      path(c, [[-24, 30], [-14, 2], [14, 2], [24, 30]]); paint(c);
+      c.beginPath(); c.moveTo(-14, 4); c.bezierCurveTo(-46, -26, -16, -36, 0, -18); c.bezierCurveTo(16, -36, 46, -26, 14, 4); c.closePath(); paint(c);
+      path(c, [[-5, -22], [-5, -34], [-15, -34], [-15, -43], [-5, -43], [-5, -52], [5, -52], [5, -43], [15, -43], [15, -34], [5, -34], [5, -22]]); paint(c);
+      base(c, 33, e);
+    },
+  };
+  const EYES = { pawn: -21, knight: -22, bishop: -18, rook: 0, queen: -6, king: -9 };
+  function piece(c, type, x, y, size, black, flash) {
+    const k = size / 100;
+    c.save(); c.translate(x, y); c.scale(k, k);
+    c.fillStyle = 'rgba(10,8,30,.35)'; c.beginPath(); c.ellipse(4, 44, 36, 9, 0, 0, 7); c.fill();
+    if (black && (type === 'queen' || type === 'king')) { // capa de jefe
+      c.fillStyle = '#8e1f38'; c.strokeStyle = INK; c.lineWidth = 4;
+      path(c, [[-14, -4], [-46, 40], [-26, 34], [-12, 44], [0, 34], [12, 44], [26, 34], [46, 40], [14, -4]]); paint(c);
+    }
+    c.fillStyle = flash ? '#fff' : black ? '#2c2836' : '#fbf0d4';
+    c.strokeStyle = black ? '#e2455a' : '#4a3320';
+    c.lineWidth = 5; c.lineJoin = 'round';
+    SHAPES[type](c, black);
+    c.save(); c.globalAlpha = black ? .18 : .5; c.fillStyle = '#fff'; c.beginPath(); c.ellipse(-8, 18, 4, 12, .25, 0, 7); c.fill(); c.restore();
+    if (black) {
+      c.fillStyle = '#ffd23f'; const ey = EYES[type], ex = type === 'knight' ? -14 : -7;
+      path(c, [[ex - 6, ey - 4], [ex + 4, ey], [ex - 4, ey + 4]]); c.fill();
+      if (type !== 'knight') { path(c, [[13, ey - 4], [3, ey], [11, ey + 4]]); c.fill(); }
+    }
+    if (!black && type === 'king') { c.fillStyle = '#f4b93a'; c.beginPath(); c.roundRect(-17, 10, 34, 8, 3); c.fill(); }
+    c.restore();
+  }
+  function coin(c, x, y, r) {
+    c.fillStyle = '#ffcb3d'; c.strokeStyle = '#8a5a00'; c.lineWidth = 2; ball(c, x, y, r); paint(c);
+    c.strokeStyle = '#fff2b0'; ball(c, x, y, r * .5); c.stroke();
+  }
+  function gem(c, x, y, r) { // icono de Elo
+    c.fillStyle = '#3fe0cf'; c.strokeStyle = '#0b5a60'; c.lineWidth = 2;
+    path(c, [[x, y - r], [x + r, y - r * .2], [x, y + r], [x - r, y - r * .2]]); paint(c);
+    c.beginPath(); c.moveTo(x - r, y - r * .2); c.lineTo(x + r, y - r * .2); c.stroke();
+  }
+  function lock(c, x, y, s, col) {
+    c.strokeStyle = col; c.lineWidth = s * .18; c.beginPath(); c.arc(x, y - s * .15, s * .28, Math.PI, 0); c.lineTo(x + s * .28, y + s * .05); c.moveTo(x - s * .28, y - s * .15); c.lineTo(x - s * .28, y + s * .05); c.stroke();
+    c.fillStyle = col; c.beginPath(); c.roundRect(x - s * .45, y, s * .9, s * .55, 3); c.fill();
+  }
+  function narrator(c, x, y, size, time) {
+    const bob = Math.sin(time * 3) * 2;
+    piece(c, 'pawn', x, y + bob, size, false);
+    const k = size / 100; c.save(); c.translate(x, y + bob); c.scale(k, k);
+    c.fillStyle = '#fff'; ball(c, -7, -23, 6); c.fill(); ball(c, 8, -23, 6); c.fill();
+    const blink = time % 3.4 < .12;
+    c.fillStyle = blink ? '#fbf0d4' : INK; ball(c, -6, -22, 3); c.fill(); ball(c, 7, -22, 3); c.fill();
+    c.strokeStyle = INK; c.lineWidth = 3; c.beginPath(); c.arc(0, -15, 6, .2, 2.9); c.stroke();
+    c.fillStyle = '#d6405a'; c.strokeStyle = INK; path(c, [[-14, -3], [0, 4], [-14, 12]]); paint(c); path(c, [[14, -3], [0, 4], [14, 12]]); paint(c);
+    c.restore();
+  }
+  window.ART = { piece, coin, gem, lock, narrator, path };
+})();
+
+</script>
+<script>
+// PROTOTYPE - NOT FOR PRODUCTION
+// Reglas del juego: progreso permanente, partida, oleadas, combate. Sin dibujo.
+// Usa de index.html: tune, rng, tone, events.
+(function () {
+  const D = window.DATA;
+  const SAVE_KEY = 'rodridle.save.v1';
+
+  // ---- Progreso permanente ------------------------------------------------------------
+  const blank = () => ({
+    elo: 0, spent: 0, xp: 0, level: 1, record: 0, board: 5, tutorial: false, metaSeen: false,
+    research: { damage: 0, speed: 0, crit: 0, factor: 0 },
+    unlocked: { pawn: true, knight: false, bishop: false, rook: false, queen: false },
+    openings: { gambito: 0, siciliana: 0, espanola: 0, francesa: 0, inglesa: 0 },
+    pending: null, runs: 0,
+  });
+  let save = blank();
+  function load() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(SAVE_KEY));
+      if (raw) {
+        save = Object.assign(blank(), raw);
+        for (const k of ['research', 'unlocked', 'openings']) save[k] = Object.assign(blank()[k], raw[k]);
+      }
+    } catch (e) { /* sin almacenamiento: se juega sin guardar */ }
+    if (save.pending) claimResult(); // el Elo de una derrota sin reclamar no se pierde
+  }
+  function persist() { try { localStorage.setItem(SAVE_KEY, JSON.stringify(save)); } catch (e) { /* idem */ } }
+  function wipe() { save = blank(); persist(); }
+  const xpNeed = () => tune.xp_level_base + tune.xp_level_step * (save.level - 1);
+
+  // ---- Compras permanentes --------------------------------------------------------------
+  function permCost(kind, key) {
+    if (kind === 'research') { const r = D.research[key]; return save.research[key] >= r.max ? null : Math.round(r.cost * Math.pow(r.growth, save.research[key])); }
+    if (kind === 'unlock') return save.unlocked[key] ? null : D.unlocks[key];
+    if (kind === 'board') return save.board >= 8 ? null : D.boardCosts[save.board - 5];
+    if (kind === 'opening') { const o = D.openings[key]; return save.openings[key] >= o.costs.length ? null : o.costs[save.openings[key]]; }
+  }
+  function unlockReady(key) { // las piezas se desbloquean una a una, en orden
+    const i = D.pieceOrder.indexOf(key); return save.unlocked[D.pieceOrder[i - 1]];
+  }
+  function permBuy(kind, key) {
+    const c = permCost(kind, key);
+    if (c == null || save.elo < c || (kind === 'unlock' && !unlockReady(key))) { tone(120, .08, 'square', .15); return false; }
+    save.elo -= c; save.spent += c;
+    if (kind === 'research') save.research[key]++;
+    if (kind === 'unlock') save.unlocked[key] = true;
+    if (kind === 'board') save.board++;
+    if (kind === 'opening') save.openings[key]++;
+    persist(); tone(660, .12, 'triangle'); tone(990, .2, 'triangle', .2);
+    return true;
+  }
+  function lockMet(key) {
+    const l = D.locked[key];
+    if (l.type === 'level') return save.level >= l.n;
+    if (l.type === 'record') return save.record >= l.n;
+    if (l.type === 'spent') return save.spent >= l.n;
+    return D.pieceOrder.slice(1).every(p => save.unlocked[p]);
+  }
+
+  // ---- Tablero: el Rey queda en (0,0); los tamaños pares crecen hacia +x/+y -------------
+  const bounds = n => ({ min: -Math.floor((n - 1) / 2), max: Math.floor(n / 2) });
+  const pieceAt = (R, x, y) => R.pieces.find(p => p.x === x && p.y === y);
+  function isFree(R, x, y) { const b = bounds(R.size); return x >= b.min && x <= b.max && y >= b.min && y <= b.max && !(x === 0 && y === 0) && !pieceAt(R, x, y); }
+
+  // ---- Partida --------------------------------------------------------------------------
+  function newRun() {
+    const R = {
+      t: 0, score: 0, gained: '', gold: 0, collected: 0, purse: 0, kills: 0, wave: 0, size: save.board,
+      king: { levels: { damage: 0, speed: 0, crit: 0, factor: 0, hp: 0, regen: 0 }, hp: 0, cd: 0, flash: 0 },
+      pieces: [], bought: { pawn: 0, knight: 0, bishop: 0, rook: 0, queen: 0 }, enemies: [], queue: [], spawnT: 0,
+      breakT: tune.first_wave_delay, started: false, inWave: false, jaqueCd: 0, jaqueFx: 0, fx: [], coins: [],
+      stats: { place: 0, speed: 0, kills: 0, buys: 0, pieceUp: 0, jaque: 0, crown: 0, wave: 0 },
+      missionNext: 0, missions: [], banner: null, over: false, won: false, nextId: 1,
+    };
+    const o = save.openings;
+    R.gold = tune.start_gold + o.gambito * D.openings.gambito.per + (save.level - 1) * tune.level_gold;
+    R.king.levels.damage = o.espanola * D.openings.espanola.per;
+    R.freeDamage = R.king.levels.damage;
+    R.king.hp = kingStat(R, 'hp');
+    const spots = [[1, 0], [-1, 0]];
+    for (let i = 0; i < o.siciliana; i++) addPiece(R, 'pawn', spots[i][0], spots[i][1], 0);
+    while (R.missions.length < 3) nextMission(R);
+    save.runs++; persist();
+    return R;
+  }
+  function kingStat(R, k) {
+    const d = D.king[k]; let val = d.base + d.step * R.king.levels[k];
+    if (save.research[k] != null) val += D.research[k].step * save.research[k];
+    if (k === 'hp') val += save.openings.francesa * D.openings.francesa.per;
+    if (k === 'crit') val = Math.min(val, 0.9);
+    return val;
+  }
+  function kingCost(R, k) {
+    const d = D.king[k]; const lv = R.king.levels[k] - (k === 'damage' ? R.freeDamage : 0);
+    if (R.king.levels[k] >= d.max) return null;
+    if (d.costs) return lv < d.costs.length ? d.costs[lv] : Math.round(d.costs[d.costs.length - 1] * Math.pow(d.growth, lv - d.costs.length + 1));
+    return Math.round(d.cost * Math.pow(d.growth, lv));
+  }
+  function spend(R, c) { if (c == null || R.gold < c) { tone(120, .06, 'square', .12); return false; } R.gold -= c; return true; }
+  function buyKing(R, k) {
+    if (!spend(R, kingCost(R, k))) return false;
+    const before = kingStat(R, 'hp'); R.king.levels[k]++;
+    if (k === 'hp') R.king.hp += kingStat(R, 'hp') - before;
+    R.stats.buys++; if (k === 'speed') R.stats.speed++;
+    tone(520 + R.king.levels[k] * 12, .07, 'triangle'); events.push('king:' + k);
+    return true;
+  }
+
+  // ---- Piezas ---------------------------------------------------------------------------
+  const piecePrice = (R, type) => Math.round(D.pieces[type].cost * Math.pow(D.pieces[type].growth, R.bought[type]));
+  function addPiece(R, type, x, y, paid) {
+    const p = { id: R.nextId++, type, x, y, up: { dmg: 0, speed: 0, special: 0 }, cd: .3, flash: 0, drop: 1, paid };
+    R.pieces.push(p); return p;
+  }
+  function place(R, type, x, y) {
+    if (!save.unlocked[type] || !isFree(R, x, y) || !spend(R, piecePrice(R, type))) return null;
+    const p = addPiece(R, type, x, y, 1); R.bought[type]++; R.stats.place++; R.started = true;
+    tone(180, .12, 'sine', .6); events.push('place:' + type); return p;
+  }
+  const pieceLevel = p => 1 + p.up.dmg + p.up.speed + p.up.special;
+  const pieceDmg = p => D.pieces[p.type].dmg * (1 + D.pieceUp.dmg.step * p.up.dmg);
+  const pieceRate = p => (1 + D.pieceUp.speed.step * p.up.speed) / D.pieces[p.type].interval;
+  function pieceCost(p, k) {
+    const u = D.pieceUp[k]; if (p.up[k] >= u.max) return null;
+    return Math.round(D.pieces[p.type].cost * u.cost * Math.pow(u.growth, p.up[k]));
+  }
+  function buyPiece(R, p, k) {
+    if (!spend(R, pieceCost(p, k))) return false;
+    p.up[k]++; p.flash = .25; R.stats.buys++; R.stats.pieceUp++;
+    tone(430 + pieceLevel(p) * 25, .07, 'triangle'); events.push('pieceUp'); return true;
+  }
+  function cheapest(p) {
+    return ['dmg', 'speed', 'special'].filter(k => pieceCost(p, k) != null).sort((a, b) => pieceCost(p, a) - pieceCost(p, b))[0];
+  }
+  const crownAllowed = type => type === 'knight' || save.unlocked[type]; // el Caballo siempre se puede coronar
+  const crownCost = type => Math.round(D.pieces[type].cost * tune.crown_cost);
+  function crown(R, p, type) {
+    if (p.type !== 'pawn' || pieceLevel(p) < tune.crown_level || !crownAllowed(type) || !spend(R, crownCost(type))) return false;
+    p.type = type;
+    p.up = { dmg: Math.floor(p.up.dmg * tune.crown_keep), speed: Math.floor(p.up.speed * tune.crown_keep), special: Math.floor(p.up.special * tune.crown_keep_special) };
+    p.flash = 1; R.stats.crown++; ring(R, p.x, p.y, '#ffd23f', 1.6);
+    [523, 659, 784, 1046].forEach((f, i) => tone(f, .18 + i * .08, 'triangle', .25)); events.push('crown:' + type); return true;
+  }
+
+  // ---- Efectos ---------------------------------------------------------------------------
+  function ring(R, x, y, color, r) { R.fx.push({ k: 'ring', x, y, color, r, t: .45, max: .45 }); }
+  function beam(R, x, y, x2, y2, color, w) { R.fx.push({ k: 'beam', x, y, x2, y2, color, w, t: .22, max: .22 }); }
+  function num(R, x, y, s, color, big) { if (R.fx.length < 140) R.fx.push({ k: 'num', x: x + (R.nextId++ % 5 - 2) * .07, y, s, color, big, t: .7, max: .7 }); }
+  function say(R, text, t = 2.6) { R.banner = { text, t, max: t }; }
+  function earn(R, n) { R.gold += n; R.collected += n; }
+
+  function hurt(R, e, dmg, crit, by) {
+    if (e.dead || e.air > 0) return;
+    e.hp -= dmg; e.flash = .1; num(R, e.x, e.y - .35, String(Math.max(1, Math.round(dmg))), crit ? '#ffd23f' : '#fff', crit);
+    if (e.hp <= 0) {
+      e.dead = true; R.kills++; R.stats.kills++; R.score = R.kills;
+      let g = D.enemies[e.type].gold * (1 + tune.gold_growth * (R.wave - 1)) * (1 + save.openings.inglesa * D.openings.inglesa.per);
+      if (by && by.type === 'pawn') g += by.up.special * D.special.pawn.per;
+      R.purse += g; g = Math.floor(R.purse); R.purse -= g; earn(R, g); // las fracciones se acumulan
+      R.coins.push({ x: e.x, y: e.y, t: 0 }); ring(R, e.x, e.y, '#e2455a', .55);
+      tone(300 + (R.kills % 6) * 30, .05, 'square', .08);
+    }
+  }
+
+  // ---- Oleadas --------------------------------------------------------------------------
+  const worldOf = w => (D.worlds.find(x => w <= x.last) || { id: 'endless' }).id;
+  const bossOf = w => w % D.bossEvery ? null : D.worlds.some(x => x.last === w) || w % 8 === 0 ? 'king' : 'queen';
+  function startWave(R) {
+    R.wave++; R.stats.wave = R.wave; R.inWave = true; R.started = true;
+    const n = Math.min(tune.wave_count_max, tune.wave_base_count + tune.wave_count_step * R.wave);
+    const pool = Object.entries(D.mix).filter(([k]) => R.wave >= (D.enemies[k].from || 1));
+    const total = pool.reduce((s, [, w]) => s + w, 0);
+    R.queue = [];
+    for (let i = 0; i < n; i++) { let r = rng() * total, pick = 'pawn'; for (const [k, w] of pool) { r -= w; if (r <= 0) { pick = k; break; } } R.queue.push(pick); }
+    for (const [k] of pool) if (D.enemies[k].from === R.wave) R.queue[2] = k; // el enemigo nuevo se presenta pronto
+    const boss = bossOf(R.wave); if (boss) { R.queue.splice(Math.floor(n / 2), 0, boss); }
+    say(R, boss ? t(boss === 'king' ? 'bossKing' : 'bossQueen') : t(worldOf(R.wave)) + ' · ' + t('wave', { n: R.wave }), boss ? 3 : 2);
+    tone(boss ? 110 : 220, .35, 'sawtooth', .18); tone(boss ? 104 : 330, .45, 'sawtooth', .12);
+    const g = D.growth.find(x => x.wave === R.wave);
+    if (g && R.size < g.size) grow(R, g.size);
+    if (R.wave === tune.jaque_unlock_wave) tone(880, .3, 'triangle', .2);
+    events.push('wave:' + R.wave);
+  }
+  function grow(R, size) {
+    R.size = size; say(R, t('boardGrows', { n: size }), 3); ring(R, 0, 0, '#3fe0cf', size * .8);
+    [392, 523, 659].forEach((f, i) => tone(f, .25 + i * .1, 'sine', .3)); events.push('grow:' + size);
+  }
+  function spawn(R, type) {
+    const b = bounds(R.size), lo = b.min - .9, hi = b.max + .9, side = Math.floor(rng() * 4), a = lo + rng() * (hi - lo);
+    const x = side === 0 ? lo : side === 1 ? hi : a, y = side === 2 ? lo : side === 3 ? hi : a;
+    const d = D.enemies[type], w = R.wave - 1;
+    const hp = d.hp * Math.pow(tune.hp_growth, Math.min(w, tune.hp_knee - 1)) * Math.pow(tune.hp_growth_late, Math.max(0, w - tune.hp_knee + 1));
+    R.enemies.push({ type, x, y, hp, max: hp, speed: d.speed * Math.min(tune.speed_cap, 1 + tune.speed_growth * w) * (.9 + rng() * .2),
+      atk: d.atk * (1 + tune.atk_growth * w), cd: .5, stun: 0, slow: 0, slowT: 0, flash: 0, air: 0, jump: d.jumpEvery ? 1 + rng() * 2 : 0, phase: rng() * 6, vx: 0, vy: 0 });
+  }
+
+  // ---- Jaque ----------------------------------------------------------------------------
+  const jaqueOpen = R => R.wave >= tune.jaque_unlock_wave;
+  const onKingLine = e => Math.abs(e.x) < .55 || Math.abs(e.y) < .55 || Math.abs(Math.abs(e.x) - Math.abs(e.y)) < .75;
+  function jaque(R) {
+    if (!jaqueOpen(R) || R.jaqueCd > 0) { tone(120, .08, 'square', .12); return false; }
+    R.jaqueCd = tune.jaque_cooldown; R.jaqueFx = .9; R.stats.jaque++;
+    const dmg = tune.jaque_dmg_king * kingStat(R, 'damage') + tune.jaque_dmg_wave * R.wave;
+    for (const e of R.enemies) if (onKingLine(e)) { e.air = 0; e.stun = tune.jaque_stun; hurt(R, e, dmg, true); }
+    tone(90, .5, 'sawtooth', .35); tone(720, .4, 'square', .15); events.push('jaque'); return true;
+  }
+
+  // ---- Misiones -------------------------------------------------------------------------
+  function nextMission(R) {
+    const i = R.missionNext++; const m = D.missions[i];
+    if (m) R.missions.push({ ...m });
+    else { const k = i - D.missions.length + 1; R.missions.push({ type: 'kills', n: 250 + 200 * k, reward: 75 + 25 * k }); }
+  }
+  const missionValue = (R, m) => Math.min(m.n, R.stats[m.type]);
+  function claim(R, i) {
+    const m = R.missions[i]; if (!m || missionValue(R, m) < m.n) return false;
+    earn(R, m.reward); R.missions.splice(i, 1); nextMission(R);
+    tone(700, .1, 'triangle'); tone(1050, .22, 'triangle', .25); events.push('claim'); return true;
+  }
+
+  // ---- Combate de las piezas ---------------------------------------------------------------
+  function lineTargets(R, p, dx, dy) {
+    const len = Math.hypot(dx, dy), ux = dx / len, uy = dy / len, b = bounds(R.size), out = [];
+    for (const e of R.enemies) {
+      const rx = e.x - p.x, ry = e.y - p.y, along = rx * ux + ry * uy;
+      if (along > .25 && Math.abs(rx * uy - ry * ux) < .48 && e.x > b.min - 1 && e.x < b.max + 1 && e.y > b.min - 1 && e.y < b.max + 1 && !e.dead && e.air <= 0) out.push({ e, along: along / len });
+    }
+    return out;
+  }
+  function reachEnd(R, p, dx, dy) { const b = bounds(R.size); let x = p.x, y = p.y; while (x + dx >= b.min && x + dx <= b.max && y + dy >= b.min && y + dy <= b.max) { x += dx; y += dy; } return [x + dx * .45, y + dy * .45]; }
+  function pieceAttack(R, p) {
+    const def = D.pieces[p.type], dmg = pieceDmg(p), s = p.up.special * D.special[p.type].per;
+    const near = e => Math.hypot(e.x, e.y); // prioridad: lo más cercano al Rey
+    if (def.kind === 'step') {
+      let best = null;
+      for (const e of R.enemies) if (!e.dead && e.air <= 0 && Math.max(Math.abs(e.x - p.x), Math.abs(e.y - p.y)) <= 1.5 && (!best || near(e) < near(best))) best = e;
+      if (!best) return false;
+      beam(R, p.x, p.y, best.x, best.y, '#fff2b0', 4); hurt(R, best, dmg, false, p); return true;
+    }
+    if (def.kind === 'jump') {
+      const radius = def.radius + s; let best = null, bs = 0;
+      for (const [dx, dy] of def.pattern) {
+        const tx = p.x + dx, ty = p.y + dy; let score = 0;
+        for (const e of R.enemies) if (!e.dead && e.air <= 0 && Math.hypot(e.x - tx, e.y - ty) <= radius) score += 1 + 1 / (1 + near(e));
+        if (score > bs) { bs = score; best = [tx, ty]; }
+      }
+      if (!best) return false;
+      beam(R, p.x, p.y, best[0], best[1], '#9be15d', 3); ring(R, best[0], best[1], '#9be15d', radius);
+      for (const e of R.enemies) if (Math.hypot(e.x - best[0], e.y - best[1]) <= radius) hurt(R, e, dmg, false, p);
+      return true;
+    }
+    let best = null, bs = 0;
+    for (const [dx, dy] of def.pattern) {
+      const list = lineTargets(R, p, dx, dy); const score = list.reduce((a, o) => a + 1 + 1 / (1 + near(o.e)), 0);
+      if (score > bs) { bs = score; best = { dx, dy, list }; }
+    }
+    if (!best) return false;
+    const [ex, ey] = reachEnd(R, p, best.dx, best.dy);
+    beam(R, p.x, p.y, ex, ey, p.type === 'bishop' ? '#c79bff' : p.type === 'rook' ? '#6fd3ff' : '#ff9bd0', p.type === 'queen' ? 12 : 8);
+    for (const o of best.list) {
+      let d = dmg; if (p.type === 'bishop') d *= 1 + s; if (p.type === 'rook') d *= 1 + s * o.along;
+      if (p.type === 'queen' && s) { o.e.slow = Math.min(.7, s); o.e.slowT = 1.2; }
+      hurt(R, o.e, d, false, p);
+    }
+    return true;
+  }
+
+  // ---- Paso de simulación ----------------------------------------------------------------
+  function update(R, dt) {
+    R.t += dt;
+    if (R.banner && (R.banner.t -= dt) <= 0) R.banner = null;
+    R.jaqueCd = Math.max(0, R.jaqueCd - dt); R.jaqueFx = Math.max(0, R.jaqueFx - dt);
+    for (const f of R.fx) f.t -= dt; R.fx = R.fx.filter(f => f.t > 0);
+    for (const c of R.coins) c.t += dt * 1.7; R.coins = R.coins.filter(c => c.t < 1);
+
+    if (R.inWave) {
+      R.spawnT -= dt;
+      if (R.queue.length && R.spawnT <= 0) { spawn(R, R.queue.shift()); R.spawnT = Math.max(tune.spawn_gap_min, tune.spawn_gap * Math.pow(.93, R.wave - 1)); }
+      if (!R.queue.length && !R.enemies.length) {
+        R.inWave = false; R.breakT = tune.wave_break;
+        const g = tune.wave_gold_base + tune.wave_gold_step * R.wave; earn(R, g);
+        say(R, t('waveClear', { n: R.wave }) + '  +' + g, 1.8); tone(587, .15, 'triangle'); tone(880, .25, 'triangle', .2);
+        if (R.wave === D.worlds[D.worlds.length - 1].last && !R.won) { R.won = true; say(R, t('victory'), 5); }
+      }
+    } else if (R.started) {
+      R.breakT -= dt; if (R.breakT <= 0) startWave(R);
+    }
+
+    for (const e of R.enemies) {
+      if (e.dead) continue;
+      e.flash = Math.max(0, e.flash - dt); e.slowT = Math.max(0, e.slowT - dt);
+      if (e.stun > 0) { e.stun -= dt; continue; }
+      const dist = Math.hypot(e.x, e.y) || .001, reach = .62 + D.enemies[e.type].size * .15;
+      if (e.air > 0) { e.air -= dt; e.x += e.vx * dt; e.y += e.vy * dt; continue; }
+      if (dist <= reach) {
+        e.cd -= dt;
+        if (e.cd <= 0) { e.cd = D.enemies[e.type].every; R.king.hp -= e.atk; R.king.flash = .2; num(R, 0, -.5, '-' + Math.round(e.atk), '#ff6b7d', true); tone(95, .12, 'square', .3); }
+        continue;
+      }
+      const sp = e.speed * (e.slowT > 0 ? 1 - e.slow : 1);
+      let ux = -e.x / dist, uy = -e.y / dist;
+      if (e.type === 'bishop') { const z = Math.sin(R.t * 2.4 + e.phase) * .8 * Math.min(1, dist - reach); [ux, uy] = [ux - uy * z, uy + ux * z]; }
+      e.x += ux * sp * dt; e.y += uy * sp * dt;
+      if (D.enemies[e.type].jumpEvery) {
+        e.jump -= dt;
+        if (e.jump <= 0 && dist > 1.9) {
+          const L = D.enemies[e.type].jumpLen, s = rng() < .5 ? -1 : 1, T = .4;
+          e.vx = (-e.x / dist * L + e.y / dist * s * .7) / T; e.vy = (-e.y / dist * L - e.x / dist * s * .7) / T;
+          e.air = T; e.jump = D.enemies[e.type].jumpEvery; tone(250, .08, 'sine', .15);
+        }
+      }
+    }
+
+    // Rey
+    const K = R.king; K.flash = Math.max(0, K.flash - dt); K.cd -= dt;
+    K.hp = Math.min(kingStat(R, 'hp'), K.hp + kingStat(R, 'regen') * dt);
+    if (K.cd <= 0) {
+      let best = null;
+      for (const e of R.enemies) if (!e.dead && e.air <= 0 && Math.hypot(e.x, e.y) <= tune.king_range && (!best || Math.hypot(e.x, e.y) < Math.hypot(best.x, best.y))) best = e;
+      if (best) {
+        const crit = rng() < kingStat(R, 'crit');
+        beam(R, 0, -.15, best.x, best.y, crit ? '#ffd23f' : '#fff', crit ? 7 : 4);
+        hurt(R, best, kingStat(R, 'damage') * (crit ? kingStat(R, 'factor') : 1), crit);
+        K.cd = 1 / kingStat(R, 'speed'); tone(crit ? 900 : 640, .04, 'triangle', .1);
+      }
+    }
+    for (const p of R.pieces) {
+      p.flash = Math.max(0, p.flash - dt); p.drop = Math.max(0, p.drop - dt * 4); p.cd -= dt;
+      if (p.cd <= 0 && pieceAttack(R, p)) p.cd = 1 / pieceRate(p);
+    }
+    R.enemies = R.enemies.filter(e => !e.dead);
+    if (K.hp <= 0) { K.hp = 0; finish(R); }
+  }
+
+  function finish(R) {
+    if (R.over) return;
+    R.over = true;
+    const w = Math.max(1, R.wave);
+    const result = {
+      wave: R.wave, kills: R.kills, gold: R.collected,
+      xp: Math.round(tune.xp_wave * w + tune.xp_kills * R.kills),
+      elo: Math.round(tune.elo_wave * w * w + tune.elo_gold * R.collected),
+      record: R.wave > save.record,
+    };
+    save.record = Math.max(save.record, R.wave); save.pending = result; persist();
+    R.result = result; R.gained = t('mate');
+    [330, 262, 196, 131].forEach((f, i) => tone(f, .3 + i * .2, 'sawtooth', .16)); events.push('mate');
+  }
+  function claimResult() {
+    const r = save.pending; if (!r) return;
+    save.elo += r.elo; save.xp += r.xp;
+    while (save.xp >= xpNeed()) { save.xp -= xpNeed(); save.level++; }
+    save.pending = null; persist(); tone(784, .2, 'triangle'); tone(1175, .35, 'triangle', .2); events.push('eloClaimed');
+  }
+
+  window.LOGIC = {
+    get save() { return save; }, load, persist, wipe, xpNeed, permCost, permBuy, unlockReady, lockMet,
+    bounds, isFree, pieceAt, newRun, kingStat, kingCost, buyKing, piecePrice, place, pieceLevel, pieceDmg, pieceRate,
+    pieceCost, buyPiece, cheapest, crown, crownAllowed, crownCost, worldOf, startWave, jaque, jaqueOpen, claim, missionValue,
+    update, finish, claimResult,
+  };
+})();
+
+</script>
+<script>
+'use strict';
+// The one-shot's starter: only what the checks read. Keep the fixed step, the clock hook,
+// window.game and the play and figures scenes. Everything else is the game's own: replace
+// what is marked "the game", and draw every figure in the brief's look, in 2D or with three.js.
+
+// ---- Built to be checked ----------------------------------------------------------------
+const params = new URLSearchParams(location.search);
+const tune = new Proxy({}, { get: (_, k) => CONFIG[k].value }); // live: tune.speed is CONFIG.speed.value
+const STEP = 1 / 60;            // simulation step in seconds; motion is per second, never per frame
+const W = 1280, H = 720;        // logical size; a pixel look lowers it and sets PIXEL
+const PIXEL = false;            // pixel looks: whole-number scale, no smoothing
+const FONT = 'sans-serif';      // the brief's look picks the type
+const TITLE = 'RodrIDLE';
+const clock = window.GAME_CLOCK || { now: () => performance.now() / 1000 }; // a check may inject one
+const CHEAP = params.get('render') === 'cheap'; // a headless shot or check: 3D draws cheap; players never see it
+let seed;
+function rng() { // mulberry32; every gameplay random call reads this, never Math.random
+  seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+const events = []; // window.game.events: anything the game wants a run to see
+
+// ---- Screen ---------------------------------------------------------------------------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+function fit() { // fills the window at any size and pixel ratio
+  const k = Math.min(innerWidth / W, innerHeight / H);
+  const s = PIXEL ? Math.max(1, Math.floor(k)) : k;
+  const r = PIXEL ? 1 : s * (devicePixelRatio || 1);
+  canvas.width = Math.round(W * r); canvas.height = Math.round(H * r);
+  canvas.style.width = Math.round(W * s) + 'px'; canvas.style.height = Math.round(H * s) + 'px';
+  canvas.style.marginTop = Math.max(0, Math.floor((innerHeight - H * s) / 2)) + 'px';
+  canvas.style.imageRendering = PIXEL ? 'pixelated' : 'auto';
+  ctx.setTransform(r, 0, 0, r, 0, 0); ctx.imageSmoothingEnabled = !PIXEL;
+}
+addEventListener('resize', fit); fit();
+function clear(c) { ctx.fillStyle = c; ctx.fillRect(0, 0, W, H); }
+// ---- Input: keys by position (event.code), OS key repeat ignored ------------------------
+const down = new Set(), hit = new Set();
+const pressed = code => hit.has(code); // true for one step after the key goes down
+addEventListener('keydown', e => {
+  startAudio();
+  if (!e.repeat) { down.add(e.code); hit.add(e.code); }
+  if (e.code === 'Space' || e.code === 'Tab' || e.code.startsWith('Arrow')) e.preventDefault();
+});
+addEventListener('keyup', e => down.delete(e.code));
+addEventListener('pointerdown', () => startAudio());
+addEventListener('blur', () => down.clear());
+
+// ---- Audio: started on first input, mute on M --------------------------------------------
+let audio = null, muted = false;
+function startAudio() {
+  if (!audio) {
+    const ac = window.GAME_AUDIO || new (window.AudioContext || window.webkitAudioContext)(); // a check may inject one
+    const out = ac.createGain(); out.gain.value = muted ? 0 : tune.volume;
+    out.connect(ac.destination); audio = { ac, out };
+  }
+  if (audio.ac.state === 'suspended') audio.ac.resume();
+}
+function setMuted(m) { muted = m; if (audio) audio.out.gain.value = m ? 0 : tune.volume; }
+addEventListener('tune', () => setMuted(muted)); // the tweak panel (an add-on), when added, moved a value: the volume follows
+function tone(freq, dur, type = 'square', vol = 0.3) {
+  if (!audio || muted) return;
+  const t = audio.ac.currentTime, o = audio.ac.createOscillator(), g = audio.ac.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g).connect(audio.out); o.start(t); o.stop(t + dur);
+}
+
+// ---- Escenas (ui.js) --------------------------------------------------------------------
+let scene, state;
+function reset() {
+  seed = Number(params.get('seed')) || CONFIG.seed;
+  LOGIC.load();
+}
+</script>
+<script>
+// PROTOTYPE - NOT FOR PRODUCTION
+// Escenas, dibujo e interfaz. Botones en modo inmediato: lo que se dibuja se puede pulsar.
+// Usa de index.html: ctx, W, H, tune, pressed, down, tone, events, canvas, params, setMuted, muted.
+(function () {
+  const D = window.DATA, L = window.LOGIC, A = window.ART;
+  const FONT_UI = '"Trebuchet MS", "Segoe UI", sans-serif';
+  const C = { bg: '#121a38', panel: '#1e2a55', panel2: '#2a3a72', line: '#4c62a8', ink: '#0b1026', text: '#fff7e2', dim: '#b9c3ee',
+    gold: '#ffcb3d', elo: '#3fe0cf', red: '#e2455a', green: '#7ed957', light: '#f2e3bd', dark: '#9a6438' };
+  const BX = 630, BY = 386, BPX = 624;
+
+  // ---- Estado de la interfaz --------------------------------------------------------------
+  let buttons = [], pointer = { x: -99, y: -99, down: false }, clicks = [], heldBtn = null, holdT = 0, repT = 0, spaceT = 0;
+  let tab = 'atk', hand = null, selected = null, cursor = { x: 1, y: 0 }, showCursor = false, fast = 1;
+  let metaTab = 'research', tut = { step: 0, t: 0 }, hint = null, seenHints = {}, wipeArm = 0, uiT = 0, tilePx = BPX / 6;
+
+  const R = () => window.RUN;
+  function startRun() {
+    window.RUN = L.newRun(); hand = null; selected = null; cursor = { x: 1, y: 0 }; showCursor = false; tab = 'atk';
+    tut = { step: L.save.tutorial ? 99 : 0, t: 0 }; hint = null; seenHints = {};
+    if (L.save.tutorial) { R().started = true; R().breakT = tune.first_wave_delay + 3; }
+    tilePx = BPX / (R().size + 1);
+    state = R(); scene = 'play';
+  }
+  const toMeta = () => { scene = 'meta'; };
+  function claimAndMeta() { L.claimResult(); toMeta(); }
+
+  // ---- Dibujo básico -----------------------------------------------------------------------
+  function txt(s, x, y, size, color = C.text, align = 'center', bold = true) {
+    ctx.fillStyle = color; ctx.font = `${bold ? 'bold ' : ''}${size}px ${FONT_UI}`; ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.fillText(s, x, y);
+  }
+  function wrap(s, x, y, maxW, size, color, lh, align = 'left') {
+    ctx.font = `bold ${size}px ${FONT_UI}`; const words = s.split(' '); let line = '', n = 0;
+    for (const w of words) { const next = line ? line + ' ' + w : w; if (ctx.measureText(next).width > maxW && line) { txt(line, x, y + n++ * lh, size, color, align); line = w; } else line = next; }
+    txt(line, x, y + n++ * lh, size, color, align); return n;
+  }
+  function box(x, y, w, h, fill, stroke, r = 10, lw = 2) {
+    ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fillStyle = fill; ctx.fill(); if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
+  }
+  const inside = (p, r) => p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+  const rects = {};
+  function button(id, x, y, w, h, onClick, o = {}) {
+    const b = { id, x, y, w, h, onClick, repeat: o.repeat }; buttons.push(b); rects[id] = b;
+    const hot = inside(pointer, b) && !o.off;
+    box(x, y + 3, w, h, C.ink, null, 10);
+    box(x, y + (hot && pointer.down ? 2 : 0), w, h, o.fill || (hot ? '#3a4f99' : C.panel2), o.stroke || C.line, 10, o.stroke ? 3 : 2);
+    if (o.off) box(x, y, w, h, 'rgba(10,14,34,.45)', null, 10);
+    if (o.label) txt(o.label, x + w / 2, y + h / 2 + 1, o.size || 16, o.color || C.text);
+    return b;
+  }
+  const short = n => n >= 1e6 ? (n / 1e6).toFixed(1) + ' M' : n >= 1e4 ? (n / 1e3).toFixed(1) + ' mil' : String(Math.floor(n));
+  function price(x, y, n, kind, size = 16, can = true) { // alineado a la derecha en x
+    const s = n == null ? t('max') : short(n);
+    txt(s, x, y, size, n == null ? C.dim : can ? (kind === 'elo' ? C.elo : C.gold) : '#ff9aa6', 'right');
+    if (n != null) { ctx.font = `bold ${size}px ${FONT_UI}`; const w = ctx.measureText(s).width; (kind === 'elo' ? A.gem : A.coin)(ctx, x - w - 12, y, 7); }
+  }
+  function bar(x, y, w, h, f, color) { box(x, y, w, h, C.ink, null, h / 2); if (f > 0) box(x, y, Math.max(h, w * Math.min(1, f)), h, color, null, h / 2); }
+  function background() {
+    const g = ctx.createRadialGradient(W / 2, H / 2, 80, W / 2, H / 2, 760); g.addColorStop(0, '#27356b'); g.addColorStop(1, '#0c1128');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  }
+
+  // ---- Tablero ----------------------------------------------------------------------------
+  function geo() { const b = L.bounds(R().size), mid = (b.min + b.max) / 2; return { b, mid, t: tilePx }; }
+  const sx = x => { const g = geo(); return BX + (x - g.mid) * g.t; };
+  const sy = y => { const g = geo(); return BY + (y - g.mid) * g.t; };
+  function tileAt(p) { const g = geo(); const x = Math.round((p.x - BX) / g.t + g.mid), y = Math.round((p.y - BY) / g.t + g.mid); return x >= g.b.min && x <= g.b.max && y >= g.b.min && y <= g.b.max ? { x, y } : null; }
+  function patternTiles(type, px, py) {
+    const def = D.pieces[type], b = L.bounds(R().size), out = [];
+    for (const [dx, dy] of def.pattern) {
+      let x = px + dx, y = py + dy;
+      while (x >= b.min && x <= b.max && y >= b.min && y <= b.max) { out.push([x, y]); if (def.kind !== 'line') break; x += dx; y += dy; }
+    }
+    return out;
+  }
+  function drawBoard() {
+    const r = R(), g = geo(), s = g.t, n = r.size, x0 = sx(g.b.min) - s / 2, y0 = sy(g.b.min) - s / 2, side = n * s;
+    box(x0 - 10, y0 - 6, side + 20, side + 22, '#3d2416', null, 14);
+    box(x0 - 10, y0 - 10, side + 20, side + 20, '#6e4326', '#d9a860', 12, 3);
+    for (let x = g.b.min; x <= g.b.max; x++) for (let y = g.b.min; y <= g.b.max; y++) {
+      const light = (x + y & 1) === 0; ctx.fillStyle = light ? C.light : C.dark; ctx.fillRect(sx(x) - s / 2, sy(y) - s / 2, s + .5, s + .5);
+      ctx.fillStyle = 'rgba(255,255,255,.18)'; ctx.fillRect(sx(x) - s / 2, sy(y) - s / 2, s, 3);
+      ctx.fillStyle = 'rgba(40,20,60,.16)'; ctx.fillRect(sx(x) - s / 2, sy(y) + s / 2 - 3, s, 3);
+    }
+    // casillas libres / patrón
+    const hover = tileAt(pointer), focus = hover || (showCursor ? cursor : null);
+    const sel = r.pieces.find(p => p.id === selected);
+    let show = null;
+    if (hand && focus && L.isFree(r, focus.x, focus.y)) show = { type: hand, x: focus.x, y: focus.y };
+    else if (sel) show = sel;
+    if (hand) for (let x = g.b.min; x <= g.b.max; x++) for (let y = g.b.min; y <= g.b.max; y++) if (L.isFree(r, x, y)) { box(sx(x) - s * .12, sy(y) - s * .12, s * .24, s * .24, 'rgba(90,200,90,.55)', null, 6); }
+    if (show) for (const [x, y] of patternTiles(show.type, show.x, show.y)) box(sx(x) - s / 2 + 4, sy(y) - s / 2 + 4, s - 8, s - 8, 'rgba(63,224,207,.28)', '#17a394', 8, 2);
+    if (focus && (hand || showCursor)) box(sx(focus.x) - s / 2 + 2, sy(focus.y) - s / 2 + 2, s - 4, s - 4, 'rgba(255,255,255,.12)', hand && !L.isFree(r, focus.x, focus.y) ? C.red : '#fff', 8, 3);
+    // alcance del Rey
+    ctx.beginPath(); ctx.arc(sx(0), sy(0), tune.king_range * s, 0, 7); ctx.fillStyle = 'rgba(255,205,60,.10)'; ctx.fill();
+    ctx.setLineDash([10, 8]); ctx.lineDashOffset = -uiT * 14; ctx.strokeStyle = '#c9861a'; ctx.lineWidth = 2.5; ctx.stroke(); ctx.setLineDash([]);
+    if (r.jaqueFx > 0) {
+      ctx.save(); ctx.beginPath(); ctx.rect(x0, y0, side, side); ctx.clip(); ctx.globalAlpha = r.jaqueFx; ctx.lineCap = 'round';
+      for (const [dx, dy] of D.pieces.queen.pattern) { for (const [w, col] of [[s * .7, 'rgba(255,60,90,.55)'], [s * .2, '#fff3a8']]) { ctx.strokeStyle = col; ctx.lineWidth = w; ctx.beginPath(); ctx.moveTo(sx(0), sy(0)); ctx.lineTo(sx(dx * 8), sy(dy * 8)); ctx.stroke(); } }
+      ctx.restore();
+    }
+    // piezas, Rey y enemigos ordenados por altura
+    const list = [{ y: 0, king: true }, ...r.pieces.map(p => ({ y: p.y, p })), ...r.enemies.map(e => ({ y: e.y, e }))].sort((a, b) => a.y - b.y);
+    for (const o of list) {
+      if (o.king) {
+        A.piece(ctx, 'king', sx(0), sy(0) - s * .08, s * .98, false, r.king.flash > .12);
+        const max = L.kingStat(r, 'hp'); bar(sx(0) - s * .42, sy(0) + s * .38, s * .84, 10, r.king.hp / max, r.king.hp / max > .35 ? C.green : C.red);
+      } else if (o.p) {
+        const p = o.p, px = sx(p.x), py = sy(p.y) - s * .06 - p.drop * 40;
+        if (p.id === selected) box(sx(p.x) - s / 2 + 3, sy(p.y) - s / 2 + 3, s - 6, s - 6, 'rgba(255,203,61,.25)', C.gold, 8, 4);
+        if (p.flash > 0) { ctx.beginPath(); ctx.arc(px, py, s * (.3 + p.flash * .4), 0, 7); ctx.fillStyle = 'rgba(255,225,90,.45)'; ctx.fill(); }
+        A.piece(ctx, p.type, px, py, s * (p.type === 'pawn' ? .74 : .86), false);
+        box(sx(p.x) + s * .12, sy(p.y) + s * .26, s * .36, 18, C.ink, C.gold, 6, 1.5); txt(String(L.pieceLevel(p)), sx(p.x) + s * .3, sy(p.y) + s * .26 + 10, 13, C.gold);
+        if (p.type === 'pawn' && L.pieceLevel(p) >= tune.crown_level) A.piece(ctx, 'queen', sx(p.x) - s * .3, sy(p.y) - s * .3 + Math.sin(uiT * 6) * 3, s * .28, false);
+        rects['piece' + p.id] = { x: sx(p.x) - s / 2, y: sy(p.y) - s / 2, w: s, h: s };
+      } else {
+        const e = o.e, d = D.enemies[e.type], lift = e.air > 0 ? Math.sin(Math.PI * e.air / .4) * s * .45 : Math.abs(Math.sin(R().t * 8 + e.phase)) * (e.stun > 0 ? 0 : 4);
+        const size = s * d.size * .86, px = sx(e.x), py = sy(e.y) - lift;
+        A.piece(ctx, e.type, px, py, size, true, e.flash > 0);
+        if (e.hp < e.max) bar(px - size * .35, py - size * .62, size * .7, 6, e.hp / e.max, C.red);
+        if (e.stun > 0) for (let i = 0; i < 3; i++) { const a = uiT * 5 + i * 2.1; A.coin(ctx, px + Math.cos(a) * size * .35, py - size * .5 + Math.sin(a) * 5, 3.5); }
+        if (e.slowT > 0) { ctx.strokeStyle = '#ff9bd0'; ctx.lineWidth = 3; ctx.beginPath(); ctx.ellipse(px, py + size * .44, size * .4, size * .12, 0, 0, 7); ctx.stroke(); }
+      }
+    }
+    for (const f of r.fx) {
+      const a = f.t / f.max; ctx.globalAlpha = a;
+      if (f.k === 'beam') { ctx.lineCap = 'round'; for (const [w, c] of [[f.w * (.5 + a), f.color], [f.w * .3, '#fff']]) { ctx.strokeStyle = c; ctx.lineWidth = w; ctx.beginPath(); ctx.moveTo(sx(f.x), sy(f.y)); ctx.lineTo(sx(f.x2), sy(f.y2)); ctx.stroke(); } }
+      else if (f.k === 'ring') { ctx.strokeStyle = f.color; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(sx(f.x), sy(f.y), f.r * s * (1.1 - a * .7), 0, 7); ctx.stroke(); }
+      else { const y = sy(f.y) - (1 - a) * 28; ctx.font = `bold ${f.big ? 22 : 16}px ${FONT_UI}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.lineWidth = 4; ctx.strokeStyle = C.ink; ctx.strokeText(f.s, sx(f.x), y); ctx.fillStyle = f.color; ctx.fillText(f.s, sx(f.x), y); }
+      ctx.globalAlpha = 1;
+    }
+    for (const c of r.coins) { const k = c.t * c.t, x = sx(c.x) + (40 - sx(c.x)) * k, y = sy(c.y) + (28 - sy(c.y)) * k - Math.sin(c.t * 3.14) * 40; A.coin(ctx, x, y, 8); }
+  }
+
+  // ---- HUD de partida ----------------------------------------------------------------------
+  function topBar() {
+    const r = R(), s = L.save;
+    box(-10, -12, W + 20, 66, C.panel, C.line, 8);
+    A.coin(ctx, 30, 27, 13); txt(short(r.gold), 52, 28, 28, C.gold, 'left');
+    txt(t('gold'), 168, 29, 14, C.dim, 'left');
+    A.gem(ctx, 244, 27, 11); txt(short(s.elo), 262, 28, 22, C.elo, 'left'); txt(t('elo'), 342, 29, 14, C.dim, 'left');
+    const world = r.wave ? t(L.worldOf(r.wave)) : t('apertura');
+    txt(world + ' · ' + t('wave', { n: r.wave }), BX, 18, 21);
+    const sub = !r.started ? t('waitPiece') : !r.inWave ? t('nextWave', { n: Math.ceil(r.breakT) }) : '';
+    if (sub) txt(sub, BX, 40, 14, C.dim);
+    else bar(BX - 130, 35, 260, 9, 1 - (r.queue.length + r.enemies.length) / Math.max(1, Math.min(tune.wave_count_max, tune.wave_base_count + tune.wave_count_step * r.wave)), C.red);
+    const max = L.kingStat(r, 'hp');
+    txt(t('hp'), 864, 28, 15, C.dim, 'left'); bar(906, 17, 180, 22, r.king.hp / max, r.king.hp / max > .35 ? '#3f9e4d' : C.red); txt(`${Math.ceil(r.king.hp)} / ${Math.round(max)}`, 996, 29, 15);
+    txt(t('level', { n: s.level }), 1186, 19, 16); bar(1116, 34, 140, 8, s.xp / L.xpNeed(), C.elo);
+  }
+  function kingValue(r, k) {
+    const f = D.king[k].fmt, v = L.kingStat(r, k);
+    return f === 'int' ? String(Math.round(v)) : f === 'dec' ? v.toFixed(2).replace('.', ',') + '/s' : f === 'pct' ? Math.round(v * 100) + ' %' : f === 'mult' ? 'x' + v.toFixed(2).replace('.', ',') : v.toFixed(2).replace('.', ',') + '/s';
+  }
+  const KNAME = { damage: 'damage', speed: 'aspeed', crit: 'crit', factor: 'factor', hp: 'hp', regen: 'regen' };
+  function kingPanel() {
+    const r = R(), x = 956, w = 316;
+    for (const [i, [id, k]] of [['atk', 'attack'], ['def', 'defense']].entries()) button('tab' + id, x + i * 160, 64, 156, 34, () => { tab = id; }, { label: t(k), size: 15, fill: tab === id ? '#5a74c9' : C.panel, stroke: tab === id ? C.gold : null });
+    Object.keys(D.king).filter(k => D.king[k].tab === tab).forEach((k, i) => {
+      const y = 108 + i * 55, c = L.kingCost(r, k), can = c != null && r.gold >= c;
+      button('k_' + k, x, y, w, 49, () => L.buyKing(r, k), { repeat: true, off: !can, stroke: can ? C.green : null });
+      txt(t(KNAME[k]), x + 12, y + 16, 15, C.text, 'left'); txt(kingValue(r, k), x + 12, y + 36, 15, C.elo, 'left');
+      txt(t('lvl', { n: r.king.levels[k] }), x + w - 12, y + 36, 14, C.dim, 'right'); price(x + w - 12, y + 16, c, 'gold', 17, can);
+    });
+    if (tab === 'def') { box(x, 222, w, 108, C.panel, null); wrap(t('rule'), x + 14, 248, w - 28, 15, C.dim, 22); }
+  }
+  function shop() {
+    const r = R(), x = 956, w = 316;
+    txt(t('pieces'), x + 4, 343, 16, C.text, 'left');
+    D.pieceOrder.forEach((type, i) => {
+      const y = 357 + i * 70, own = L.save.unlocked[type], c = L.piecePrice(r, type), can = own && r.gold >= c;
+      button('buy_' + type, x, y, w, 64, () => pick(type), { off: !can, stroke: hand === type ? C.gold : can ? C.green : null });
+      A.piece(ctx, type, x + 32, y + 33, 56, false);
+      txt(t(type), x + 66, y + 20, 17, C.text, 'left');
+      if (own) { txt(t(type + 'D'), x + 66, y + 45, 13, C.dim, 'left', false); price(x + w - 12, y + 20, c, 'gold', 17, can); }
+      else { txt(t('locked'), x + 66, y + 45, 13, C.dim, 'left', false); price(x + w - 40, y + 45, D.unlocks[type], 'elo', 14); A.lock(ctx, x + w - 22, y + 20, 22, C.dim); }
+    });
+  }
+  function pick(type) {
+    const r = R();
+    if (!L.save.unlocked[type] || r.gold < L.piecePrice(r, type)) { tone(120, .08, 'square', .12); return; }
+    hand = hand === type ? null : type; selected = null; tone(500, .05);
+    if (hand && !L.isFree(r, cursor.x, cursor.y)) { const b = L.bounds(r.size); for (const [x, y] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]]) if (L.isFree(r, x, y)) { cursor = { x, y }; break; } }
+  }
+  function tryPlace(tile) {
+    const p = L.place(R(), hand, tile.x, tile.y);
+    if (p) { if (R().gold < L.piecePrice(R(), hand) || !down.has('ShiftLeft')) hand = null; }
+    else tone(120, .08, 'square', .12);
+  }
+  function spValue(p) {
+    const per = D.special[p.type].per * p.up.special;
+    return t('spv_' + p.type, { n: p.type === 'pawn' ? Math.round(per) : p.type === 'knight' ? (D.pieces.knight.radius + per).toFixed(2).replace('.', ',') : Math.round(per * 100) });
+  }
+  function piecePanel(p) {
+    const r = R(), x = 956, w = 316;
+    box(x, 64, w, 642, C.panel, C.gold, 12);
+    A.piece(ctx, p.type, x + 44, 110, 70, false);
+    txt(`${t(p.type)} · ${t('lvl', { n: L.pieceLevel(p) })}`, x + 88, 96, 21, C.text, 'left');
+    txt(t('pieceStats', { d: L.pieceDmg(p).toFixed(1).replace('.', ','), s: L.pieceRate(p).toFixed(2).replace('.', ',') }), x + 88, 124, 14, C.elo, 'left');
+    button('close', x + w - 84, 150, 74, 30, () => { selected = null; }, { label: t('close'), size: 14 });
+    txt(t(p.type + 'D'), x + 12, 165, 13, C.dim, 'left', false);
+    const names = { dmg: t('pdmg'), speed: t('pspeed'), special: t('sp_' + p.type) };
+    const vals = { dmg: t('lvl', { n: p.up.dmg }), speed: t('lvl', { n: p.up.speed }), special: spValue(p) };
+    ['dmg', 'speed', 'special'].forEach((k, i) => {
+      const y = 192 + i * 60, c = L.pieceCost(p, k), can = c != null && r.gold >= c;
+      button('p_' + k, x + 10, y, w - 20, 53, () => L.buyPiece(r, p, k), { repeat: true, off: !can, stroke: can ? C.green : null });
+      txt(names[k], x + 22, y + 17, 16, C.text, 'left'); txt(vals[k], x + 22, y + 39, 14, C.elo, 'left'); price(x + w - 22, y + 27, c, 'gold', 17, can);
+    });
+    const best = L.cheapest(p), bc = best ? L.pieceCost(p, best) : null;
+    button('upbest', x + 10, 378, w - 20, 54, () => { const k = L.cheapest(p); if (k) L.buyPiece(r, p, k); }, { repeat: true, off: bc == null || r.gold < bc, fill: '#7a5a12', stroke: C.gold });
+    txt(t('upBest'), x + w / 2, 396, 15); txt(t('holdHint'), x + w / 2, 418, 13, C.light, 'center', false);
+    if (p.type === 'pawn') {
+      txt(t('crown'), x + 12, 458, 17, C.gold, 'left');
+      const ready = L.pieceLevel(p) >= tune.crown_level;
+      if (!ready) { wrap(t('crownNeed', { n: tune.crown_level }), x + 12, 486, w - 24, 14, C.dim, 20); bar(x + 12, 520, w - 24, 12, L.pieceLevel(p) / tune.crown_level, C.gold); }
+      else D.pieceOrder.slice(1).forEach((type, i) => {
+        const bx = x + 10 + (i % 2) * 151, y = 478 + Math.floor(i / 2) * 106, ok = L.crownAllowed(type), c = L.crownCost(type), can = ok && r.gold >= c;
+        button('crown_' + type, bx, y, 145, 98, () => { if (L.crown(r, p, type)) hint = { text: t('crowned'), t: 2.5 }; }, { off: !can, stroke: can ? C.gold : null });
+        A.piece(ctx, type, bx + 40, y + 40, 62, false); txt(t(type), bx + 102, y + 36, 15);
+        if (ok) price(bx + 112, y + 80, c, 'gold', 16, can); else { A.lock(ctx, bx + 106, y + 62, 18, C.dim); txt(t('crownLocked'), bx + 62, y + 80, 13, C.dim); }
+      });
+    }
+  }
+  function leftPanel() {
+    const r = R(), x = 8, w = 300;
+    txt(t('missions'), x + 6, 71, 16, C.text, 'left');
+    r.missions.forEach((m, i) => {
+      const y = 86 + i * 76, val = L.missionValue(r, m), done = val >= m.n;
+      box(x, y, w, 70, done ? '#2c5a44' : C.panel, done ? C.green : C.line, 10);
+      wrap(t('m_' + m.type, { n: m.n }), x + 10, y + 16, done ? 180 : 210, 14, C.text, 17);
+      bar(x + 10, y + 52, 130, 9, val / m.n, C.green); txt(`${val}/${m.n}`, x + 148, y + 57, 13, C.dim, 'left');
+      if (done) button('claim' + i, x + 194, y + 20, 98, 38, () => L.claim(r, i), { label: t('claim'), size: 15, fill: '#3f9e4d', stroke: '#c8ff9e' });
+      price(x + w - 10, done ? y + 11 : y + 22, m.reward, 'gold', 14);
+    });
+    // Jaque
+    const open = L.jaqueOpen(r), ready = open && r.jaqueCd <= 0;
+    button('jaque', x, 528, w, 86, () => L.jaque(r), { off: !ready, fill: ready ? '#a32440' : C.panel2, stroke: ready ? '#ffd23f' : null });
+    if (ready) { ctx.strokeStyle = `rgba(255,210,63,${.4 + .4 * Math.sin(uiT * 6)})`; ctx.lineWidth = 4; ctx.strokeRect(x + 6, 534, w - 12, 74); }
+    txt(open ? t('jaque') : t('jaqueLocked', { n: tune.jaque_unlock_wave }), x + w / 2, 558, open ? 28 : 19);
+    if (open) { if (ready) txt(t('ready'), x + w / 2, 592, 15, C.gold); else { bar(x + 20, 588, w - 90, 12, 1 - r.jaqueCd / tune.jaque_cooldown, '#ffd23f'); txt(Math.ceil(r.jaqueCd) + ' s', x + w - 40, 594, 15); } }
+    else A.lock(ctx, x + w / 2, 586, 22, C.dim);
+    const canCall = r.started && !r.inWave;
+    button('call', x, 624, w, 36, callWave, { label: t('callWave'), size: 15, off: !canCall });
+    button('pauseB', x, 668, 96, 38, () => { scene = 'pause'; }, { label: t('pause'), size: 13 });
+    button('speedB', x + 102, 668, 96, 38, () => { fast = fast === 1 ? 2 : fast === 2 ? 3 : 1; }, { label: t('speed', { n: fast }).replace('Velocidad', 'Vel.'), size: 13 });
+    button('muteB', x + 204, 668, 96, 38, () => setMuted(!muted), { label: muted ? t('soundOff') : t('soundOn'), size: 13 });
+  }
+  function callWave() { if (R().started && !R().inWave) R().breakT = 0; }
+
+  // ---- Narrador ----------------------------------------------------------------------------
+  function tutorialTarget() {
+    const r = R(), p = r.pieces[0];
+    switch (tut.step) {
+      case 1: return rects.buy_pawn;
+      case 2: return { x: sx(1) - 20, y: sy(0) - 20, w: 40, h: 40 };
+      case 3: return selected ? rects.close : tab === 'atk' ? rects.k_damage : rects.tabatk;
+      case 4: return p ? rects['piece' + p.id] : null;
+      case 5: return selected ? rects.upbest : p ? rects['piece' + p.id] : null;
+    }
+    return null;
+  }
+  function advanceTutorial(dt) {
+    const r = R(); tut.t += dt;
+    const next = () => { tut.step++; tut.t = 0; if (tut.step > 6) { tut.step = 99; L.save.tutorial = true; L.persist(); } };
+    if (tut.step === 1 && (hand === 'pawn' || r.stats.place)) next();
+    else if (tut.step === 2) { if (r.stats.place) next(); else if (!hand) { tut.step = 1; } }
+    else if (tut.step === 3 && (r.king.levels.damage > r.freeDamage || tut.t > 25)) next();
+    else if (tut.step === 4 && (selected || tut.t > 30 || !r.pieces.length)) next();
+    else if (tut.step === 5 && (r.stats.pieceUp || tut.t > 40)) next();
+    else if (tut.step === 6 && tut.t > 12) next();
+    if (hint && (hint.t -= dt) <= 0) hint = null;
+    if (tut.step >= 3 && !hint) {
+      const once = (k, cond, text) => { if (cond && !seenHints[k] && !hint) { seenHints[k] = 1; hint = { text, t: 7, k }; } };
+      once('jaque', L.jaqueOpen(r) && r.jaqueCd <= 0 && r.enemies.length > 2, t('tJaque'));
+      once('crown', r.pieces.some(p => p.type === 'pawn' && L.pieceLevel(p) >= tune.crown_level), t('tCrown'));
+      once('mission', r.missions.some(m => L.missionValue(r, m) >= m.n), t('tMission'));
+    }
+  }
+  function bubble(x, y, w, h, message, ok) {
+    box(x, y, w, h, '#fffaf0', C.ink, 14, 3);
+    txt(t('n_name'), x + 12, y + 18, 15, '#a3243c', 'left');
+    wrap(message, x + 12, y + 42, w - 24, 15, '#241a33', 20);
+    if (ok) button('tok', x + w - 82, y + h - 38, 70, 30, ok, { label: t('tOk'), size: 15, fill: '#3f9e4d' });
+  }
+  function narration() {
+    const r = R();
+    let message = null, ok = null, target = null;
+    if (tut.step === 0) { message = t('t0'); ok = () => { tut.step = 1; tut.t = 0; }; }
+    else if (hint && (tut.step > 6 || hint.k === 'jaque')) { message = hint.text; target = hint.k === 'jaque' ? rects.jaque : hint.k === 'mission' ? rects[Object.keys(rects).find(k => /^claim\d/.test(k) && buttons.includes(rects[k]))] : null; }
+    else if (tut.step <= 6) { message = t('t' + tut.step, { n: tune.crown_level }); if (tut.step === 6) ok = () => { tut.step = 99; L.save.tutorial = true; L.persist(); }; target = tutorialTarget(); }
+    else if (hint) message = hint.text;
+    if (message) { A.narrator(ctx, 50, 478, 82, uiT); bubble(96, 320 + 2, 212, 198, message, ok); }
+    else { A.narrator(ctx, 50, 478, 82, uiT); }
+    if (target) {
+      const cx = target.x + target.w / 2, below = target.y < 110, cy = below ? target.y + target.h + 22 : target.y - 22, b = Math.sin(uiT * 8) * 7;
+      ctx.save(); ctx.translate(cx, cy + (below ? b : -b)); if (below) ctx.rotate(Math.PI);
+      ctx.fillStyle = '#ffd23f'; ctx.strokeStyle = C.ink; ctx.lineWidth = 3;
+      A.path(ctx, [[-8, -30], [8, -30], [8, -6], [20, -6], [0, 18], [-20, -6], [-8, -6]]); ctx.fill(); ctx.stroke(); ctx.restore();
+    }
+  }
+  function drawPlay() {
+    background(); const r = R();
+    drawBoard(); topBar(); leftPanel(); narration();
+    const sel = r.pieces.find(p => p.id === selected);
+    if (sel) piecePanel(sel); else { kingPanel(); shop(); }
+    if (hand) { button('cancel', BX - 110, 664, 220, 38, () => { hand = null; }, { label: t('cancel'), size: 15 }); box(BX - 120, 62, 240, 28, C.ink, C.gold, 8); txt(t('pickTile'), BX, 77, 15, C.gold); }
+    if (r.banner) { const a = Math.min(1, r.banner.t * 2, (r.banner.max - r.banner.t) * 5 + .15); ctx.globalAlpha = a; ctx.font = `bold 24px ${FONT_UI}`; const w = ctx.measureText(r.banner.text).width + 50; box(BX - w / 2, 100, w, 48, 'rgba(11,16,38,.92)', C.gold, 12, 3); txt(r.banner.text, BX, 125, 24, C.gold); ctx.globalAlpha = 1; }
+  }
+
+  // ---- Entrada ------------------------------------------------------------------------------
+  function toLogical(e) { const b = canvas.getBoundingClientRect(); return { x: (e.clientX - b.left) * W / b.width, y: (e.clientY - b.top) * H / b.height }; }
+  canvas.style.touchAction = 'none';
+  canvas.addEventListener('pointerdown', e => { const p = toLogical(e); pointer = { ...p, down: true }; clicks.push(p); showCursor = false; try { canvas.setPointerCapture(e.pointerId); } catch (x) { } });
+  canvas.addEventListener('pointermove', e => { Object.assign(pointer, toLogical(e)); showCursor = false; });
+  const release = e => { pointer.down = false; heldBtn = null; if (e.pointerType === 'touch') { pointer.x = pointer.y = -99; } };
+  canvas.addEventListener('pointerup', release); canvas.addEventListener('pointercancel', release);
+  canvas.addEventListener('contextmenu', e => { e.preventDefault(); hand = null; selected = null; });
+  function handleClicks(dt) {
+    for (const p of clicks) {
+      const b = [...buttons].reverse().find(b => inside(p, b));
+      if (b) { b.onClick(); if (b.repeat) { heldBtn = b.id; holdT = 0; repT = 0; } continue; }
+      if (scene !== 'play') continue;
+      const tile = tileAt(p); if (!tile) continue;
+      if (hand) tryPlace(tile);
+      else { const q = L.pieceAt(R(), tile.x, tile.y); selected = q ? q.id : null; if (q) tone(600, .05); }
+    }
+    clicks = [];
+    if (heldBtn && pointer.down) {
+      holdT += dt; if (holdT > .35 && (repT -= dt) <= 0) { repT = .09; const b = buttons.find(b => b.id === heldBtn); if (b && inside(pointer, b)) b.onClick(); }
+    }
+  }
+  function playKeys(dt) {
+    const r = R();
+    if (pressed('Digit1')) { tab = 'atk'; selected = null; }
+    if (pressed('Digit2')) { tab = 'def'; selected = null; }
+    ['KeyZ', 'KeyX', 'KeyC', 'KeyV', 'KeyB'].forEach((k, i) => { if (pressed(k)) pick(D.pieceOrder[i]); });
+    const dirs = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    for (const k in dirs) if (pressed(k)) { const b = L.bounds(r.size); showCursor = true; pointer.x = pointer.y = -99; cursor = { x: Math.max(b.min, Math.min(b.max, cursor.x + dirs[k][0])), y: Math.max(b.min, Math.min(b.max, cursor.y + dirs[k][1])) }; }
+    if (pressed('Enter')) {
+      if (tut.step === 0) { tut.step = 1; tut.t = 0; }
+      else if (hand) { showCursor = true; tryPlace(cursor); }
+      else { const q = L.pieceAt(r, cursor.x, cursor.y); if (q) { selected = q.id; showCursor = true; } }
+    }
+    const sel = r.pieces.find(p => p.id === selected);
+    if (pressed('Tab') && r.pieces.length) selected = r.pieces[(r.pieces.findIndex(p => p.id === selected) + 1) % r.pieces.length].id;
+    if (sel) {
+      if (pressed('KeyQ')) L.buyPiece(r, sel, 'dmg');
+      if (pressed('KeyW')) L.buyPiece(r, sel, 'speed');
+      if (pressed('KeyE')) L.buyPiece(r, sel, 'special');
+      if (pressed('Space')) { const k = L.cheapest(sel); if (k) L.buyPiece(r, sel, k); spaceT = .35; }
+      else if (down.has('Space') && (spaceT -= dt) <= 0) { spaceT = .09; const k = L.cheapest(sel); if (k && r.gold >= L.pieceCost(sel, k)) L.buyPiece(r, sel, k); }
+    }
+    if (pressed('KeyJ')) L.jaque(r);
+    if (pressed('KeyN')) callWave();
+    if (pressed('KeyF')) fast = fast === 1 ? 2 : fast === 2 ? 3 : 1;
+    for (let i = 0; i < 9; i++) if (pressed('Numpad' + (i + 1))) L.claim(r, i);
+    if (pressed('KeyG')) { const i = r.missions.findIndex(m => L.missionValue(r, m) >= m.n); if (i >= 0) L.claim(r, i); }
+    if (pressed('Escape')) { if (hand || selected) { hand = null; selected = null; } else scene = 'pause'; }
+    else if (pressed('KeyP')) scene = 'pause';
+  }
+
+  // ---- Pantallas ----------------------------------------------------------------------------
+  function drawTitle() {
+    background(); const s = L.save;
+    for (let i = 0; i < 20; i++) { ctx.fillStyle = i % 2 === (i / 10 | 0) ? 'rgba(242,227,189,.10)' : 'rgba(154,100,56,.16)'; ctx.fillRect((i % 10) * 128, 520 + (i / 10 | 0) * 100, 128, 100); }
+    A.piece(ctx, 'king', W / 2, 150, 190, false);
+    A.piece(ctx, 'rook', 250, 200, 110, false); A.piece(ctx, 'knight', 370, 215, 100, false);
+    A.piece(ctx, 'queen', 1030, 200, 120, true); A.piece(ctx, 'bishop', 910, 215, 100, true);
+    txt(t('title'), W / 2, 300, 76, C.gold); txt(t('subtitle'), W / 2, 355, 22);
+    button('play', W / 2 - 150, 395, 300, 62, startRun, { label: t('play') + ' (Enter)', size: 25, fill: '#3f9e4d', stroke: '#c8ff9e' });
+    button('perm', W / 2 - 150, 470, 300, 46, toMeta, { label: t('perm'), size: 18 });
+    A.gem(ctx, W / 2 - 150, 546, 10); txt(`${short(s.elo)} ${t('elo')}  ·  ${t('level', { n: s.level })}  ·  ${t('record', { n: s.record })}`, W / 2 + 10, 547, 17, C.dim);
+    txt(t('rule'), W / 2, 590, 18, C.elo);
+    txt(t('controls1'), W / 2, 636, 15, C.dim, 'center', false); txt(t('controls2'), W / 2, 662, 15, C.dim, 'center', false);
+    button('wipe', 1070, 14, 196, 34, () => { if (wipeArm > 0) { L.wipe(); wipeArm = 0; } else wipeArm = 3; }, { label: wipeArm > 0 ? t('wipeSure') : t('wipe'), size: 14 });
+  }
+  function drawOver() {
+    drawPlay(); buttons = [];
+    const r = R().result; ctx.fillStyle = 'rgba(8,10,28,.82)'; ctx.fillRect(0, 0, W, H);
+    box(390, 70, 500, 580, C.panel, C.red, 18, 4);
+    A.piece(ctx, 'king', 460, 138, 90, false); A.piece(ctx, 'queen', 820, 138, 90, true);
+    txt(t('mate'), 640, 135, 44, C.red);
+    if (r.record) { box(490, 180, 300, 36, '#7a5a12', C.gold, 10); txt(t('newRecord'), 640, 199, 19, C.gold); }
+    [['sWave', r.wave], ['sKills', r.kills], ['sGold', r.gold], ['sXp', r.xp], ['sElo', r.elo]].forEach(([k, v], i) => {
+      const y = 254 + i * 52, elo = k === 'sElo';
+      box(420, y - 22, 440, 44, elo ? '#13525c' : C.panel2, elo ? C.elo : null);
+      txt(t(k), 440, y + 1, elo ? 22 : 18, C.text, 'left'); txt(String(v), 840, y + 1, elo ? 30 : 22, elo ? C.elo : C.gold, 'right');
+    });
+    txt(t('rule'), 640, 522, 14, C.dim);
+    button('claimElo', 490, 548, 300, 64, claimAndMeta, { label: t('claimElo'), size: 23, fill: '#157f78', stroke: C.elo });
+  }
+  const TABS = ['research', 'tPieces', 'board', 'openings'], LOCKS = ['shop', 'quests', 'combat', 'potions', 'runes', 'gear'];
+  function permCard(id, x, y, w, h, icon, title, desc, level, cost, onBuy, blocked) {
+    const can = cost != null && L.save.elo >= cost && !blocked;
+    box(x, y, w, h, C.panel, can ? C.elo : C.line, 14);
+    icon(x + 52, y + h / 2 - 2);
+    txt(title, x + 104, y + 26, 19, C.text, 'left'); wrap(desc, x + 104, y + 52, w - 280, 14, C.dim, 18);
+    if (level) txt(level, x + 104, y + h - 16, 14, C.gold, 'left');
+    button(id, x + w - 164, y + 18, 148, h - 36, onBuy, { off: !can, fill: can ? '#157f78' : C.panel2, stroke: can ? C.elo : null });
+    if (cost == null) txt(level === null ? t('owned') : t('max'), x + w - 90, y + h / 2, 15, C.dim);
+    else if (blocked) { A.lock(ctx, x + w - 90, y + 32, 20, C.dim); txt(blocked, x + w - 90, y + h - 32, 13, C.dim); }
+    else { txt(t('buy'), x + w - 90, y + 36, 16); price(x + w - 64, y + h - 34, cost, 'elo', 18, can); }
+  }
+  function drawMeta() {
+    background(); const s = L.save;
+    box(-10, -12, W + 20, 80, C.panel, C.line, 8);
+    txt(t('perm'), 24, 34, 28, C.text, 'left');
+    A.gem(ctx, 520, 32, 15); txt(short(s.elo), 544, 34, 30, C.elo, 'left'); txt(t('elo'), 660, 36, 16, C.dim, 'left');
+    txt(t('level', { n: s.level }), 790, 22, 17, C.text, 'left'); bar(790, 40, 220, 12, s.xp / L.xpNeed(), C.elo); txt(`${s.xp}/${L.xpNeed()} XP`, 1022, 46, 13, C.dim, 'left');
+    txt(t('record', { n: s.record }), 1256, 22, 15, C.gold, 'right');
+    [...TABS, ...LOCKS].forEach((k, i) => {
+      const lock = i >= TABS.length, y = 84 + i * 53 + (lock ? 10 : 0);
+      button('m_' + k, 16, y, 220, 45, () => { metaTab = k; }, { fill: metaTab === k ? '#5a74c9' : lock ? C.panel : C.panel2, stroke: metaTab === k ? C.gold : null });
+      txt(t(k), 30, y + 23, 17, lock ? C.dim : C.text, 'left'); if (lock) A.lock(ctx, 214, y + 18, 20, L.lockMet(k) ? C.green : C.dim);
+    });
+    const X = 260, CW = 496;
+    const grid = i => [X + (i % 2) * (CW + 14), 84 + Math.floor(i / 2) * 134];
+    if (metaTab === 'research') Object.keys(D.research).forEach((k, i) => {
+      const [x, y] = grid(i), d = D.research[k], n = s.research[k], pct = k === 'crit', val = pct ? Math.round(d.step * 100) : String(d.step).replace('.', ',');
+      permCard('r_' + k, x, y, CW, 120, (a, b) => A.piece(ctx, 'king', a, b, 76, false), t(KNAME[k]), t('r_' + k, { n: val }), t('lvl', { n }) + ' / ' + d.max, L.permCost('research', k), () => L.permBuy('research', k));
+    });
+    if (metaTab === 'tPieces') D.pieceOrder.forEach((k, i) => {
+      const [x, y] = grid(i), prev = D.pieceOrder[i - 1];
+      permCard('u_' + k, x, y, CW, 120, (a, b) => A.piece(ctx, k, a, b, 84, false), t(k), t(k + 'D'), s.unlocked[k] ? null : ' ', L.permCost('unlock', k), () => L.permBuy('unlock', k), !s.unlocked[k] && !L.unlockReady(k) ? t('needPrev', { n: t(prev) }) : null);
+    });
+    if (metaTab === 'board') {
+      permCard('boardUp', X, 84, 1006, 130, (a, b) => { for (let i = 0; i < 16; i++) { ctx.fillStyle = (i + (i / 4 | 0)) % 2 ? C.dark : C.light; ctx.fillRect(a - 36 + (i % 4) * 18, b - 36 + (i / 4 | 0) * 18, 18, 18); } }, t('startBoard', { n: s.board }), s.board < 8 ? `→ ${s.board + 1}x${s.board + 1}` : '', `${s.board * s.board - 1} ${t('free')}`, L.permCost('board'), () => L.permBuy('board'));
+      const n = s.board, cell = 46, x0 = 763 - n * cell / 2, y0 = 250 + (8 - n) * cell / 2;
+      for (let i = 0; i < n * n; i++) { ctx.fillStyle = (i % n + (i / n | 0)) % 2 ? C.dark : C.light; ctx.fillRect(x0 + (i % n) * cell, y0 + (i / n | 0) * cell, cell, cell); }
+      const m = Math.floor((n - 1) / 2); A.piece(ctx, 'king', x0 + (m + .5) * cell, y0 + (m + .5) * cell, 44, false);
+    }
+    if (metaTab === 'openings') Object.keys(D.openings).forEach((k, i) => {
+      const [x, y] = grid(i), n = s.openings[k], type = { gambito: 'queen', siciliana: 'pawn', espanola: 'bishop', francesa: 'rook', inglesa: 'knight' }[k];
+      permCard('o_' + k, x, y, CW, 120, (a, b) => A.piece(ctx, type, a, b, 76, false), t(k), t('o_' + k), t('lvl', { n }) + ' / ' + D.openings[k].costs.length, L.permCost('opening', k), () => L.permBuy('opening', k));
+    });
+    if (LOCKS.includes(metaTab)) {
+      const l = D.locked[metaTab];
+      box(X, 84, 1006, 520, C.panel, C.line, 14); A.lock(ctx, 763, 240, 110, L.lockMet(metaTab) ? C.green : C.dim);
+      txt(t(metaTab), 763, 370, 34); txt(t('lock_' + l.type, { n: l.n }), 763, 420, 20, C.gold);
+      if (L.lockMet(metaTab)) txt(t('soon'), 763, 460, 17, C.green);
+    }
+    A.narrator(ctx, 300, 672, 70, uiT); box(346, 634, 420, 68, '#fffaf0', C.ink, 12, 3); wrap(t('tMeta'), 362, 656, 390, 15, '#241a33', 20);
+    button('menu', 790, 642, 140, 52, () => { scene = 'title'; }, { label: t('menu'), size: 18 });
+    button('newrun', 946, 642, 320, 52, startRun, { label: t('newRun'), size: 21, fill: '#3f9e4d', stroke: '#c8ff9e' });
+  }
+  function drawFigures() {
+    background(); buttons = [];
+    D.pieceOrder.concat('king').forEach((k, i) => { A.piece(ctx, k, 140 + i * 200, 180, 150, false); txt(t(k === 'king' ? 'king' : k), 140 + i * 200, 285, 18); });
+    ctx.fillStyle = C.light; ctx.fillRect(20, 360, 1240, 230);
+    Object.keys(D.enemies).forEach((k, i) => { A.piece(ctx, k, 140 + i * 200, 470, 150, true); txt(k === 'king' ? t('kingE') : t(k) + ' negro'.replace('o', k === 'rook' || k === 'queen' ? 'a' : 'o'), 140 + i * 200, 615, 18); });
+    A.narrator(ctx, 140, 670, 70, 1); txt(t('n_name'), 240, 680, 18);
+  }
+
+  function portraitNotice() {
+    if (innerHeight > innerWidth * 1.15) { ctx.fillStyle = 'rgba(8,10,28,.94)'; ctx.fillRect(0, 0, W, H); wrap(t('rotate'), W / 2, H / 2, 1100, 56, C.gold, 70, 'center'); }
+  }
+  function frameStart() { buttons = []; }
+  function draw(fn) { return () => { frameStart(); fn(); portraitNotice(); }; }
+
+  window.UI = {
+    scenes: {
+      figures: { update(dt) { uiT += dt; }, draw: drawFigures },
+      title: { update(dt) { uiT += dt; wipeArm -= dt; handleClicks(dt); if (scene === 'title' && (pressed('Enter') || pressed('Space'))) startRun(); }, draw: draw(drawTitle) },
+      play: {
+        update(dt) {
+          uiT += dt; handleClicks(dt); if (scene !== 'play') return;
+          playKeys(dt); if (scene !== 'play') return;
+          const r = R(); advanceTutorial(dt);
+          tilePx += (BPX / (r.size + 1) - tilePx) * Math.min(1, dt * 4);
+          for (let i = 0; i < fast && !r.over; i++) L.update(r, dt);
+          if (selected && !r.pieces.some(p => p.id === selected)) selected = null;
+          if (r.over) { hand = null; heldBtn = null; clicks = []; scene = 'over'; }
+        },
+        draw: draw(drawPlay),
+      },
+      pause: {
+        update(dt) { uiT += dt; handleClicks(dt); if (scene === 'pause' && (pressed('KeyP') || pressed('Escape') || pressed('Enter'))) scene = 'play'; },
+        draw: draw(() => {
+          drawPlay(); buttons = []; ctx.fillStyle = 'rgba(8,10,28,.75)'; ctx.fillRect(0, 0, W, H);
+          txt(t('paused'), W / 2, 230, 44, C.gold); txt(t('rule'), W / 2, 290, 18);
+          txt(t('controls1'), W / 2, 336, 15, C.dim); txt(t('controls2'), W / 2, 362, 15, C.dim);
+          button('resume', W / 2 - 140, 400, 280, 56, () => { scene = 'play'; }, { label: t('resume'), size: 20, fill: '#3f9e4d' });
+          button('quit', W / 2 - 140, 474, 280, 46, () => { L.finish(R()); scene = 'over'; }, { label: t('quit'), size: 18 });
+        }),
+      },
+      over: { update(dt) { uiT += dt; R().banner = null; handleClicks(dt); if (scene === 'over' && (pressed('Enter') || pressed('KeyR'))) claimAndMeta(); }, draw: draw(drawOver) },
+      meta: {
+        update(dt) {
+          uiT += dt; handleClicks(dt); if (scene !== 'meta') return;
+          const all = [...TABS, ...LOCKS], i = all.indexOf(metaTab);
+          ['Digit1', 'Digit2', 'Digit3', 'Digit4'].forEach((k, j) => { if (pressed(k)) metaTab = TABS[j]; });
+          if (pressed('ArrowDown')) metaTab = all[(i + 1) % all.length];
+          if (pressed('ArrowUp')) metaTab = all[(i + all.length - 1) % all.length];
+          if (pressed('Escape')) scene = 'title';
+          if (pressed('Enter')) startRun();
+        },
+        draw: draw(drawMeta),
+      },
+    },
+    startRun,
+    ui: () => ({ hand, selected, tab, tut: tut.step, fast, metaTab, buttons, tileScreen: (x, y) => [sx(x), sy(y)] }),
+  };
+})();
+
+</script>
+<script>
+'use strict';
+const scenes = UI.scenes;
+
+// ---- Loop: fixed step, frame time clamped ---------------------------------------------
+function step() {
+  if (pressed('KeyM')) { setMuted(!muted); hit.delete('KeyM'); }
+  scenes[scene].update(STEP); hit.clear();
+}
+let last, acc = 0, ALPHA = 1; // ALPHA: how far the frame is between the last two steps
+function tick() {
+  const now = clock.now();
+  acc += Math.min(now - last, 0.25); last = now; // a stall never fast-forwards the game
+  while (acc >= STEP) { step(); acc -= STEP; }
+  ALPHA = acc / STEP; // draw between steps, so the view never judders
+  drawFrame();
+}
+function drawFrame() { scenes[scene].draw(); }
+function frame() { tick(); requestAnimationFrame(frame); }
+// A headless browser on a time budget runs timers but almost no animation frames: a timer
+// ticks when no frame has come for 100 ms on a visible page; a hidden tab stays paused.
+function timer() { if (document.visibilityState === 'visible' && clock.now() - last > 0.1) tick(); }
+
+// ---- What a check can read and drive (?manual=1 stops the loop; players never see it) ----
+window.game = {
+  get scene() { return scene; },
+  get state() { return state; },
+  press(code) { hit.add(code); },
+  hold(code, on) { on ? down.add(code) : down.delete(code); },
+  get events() { return events; }, // the loop steps; a check empties it
+  step(n = 1, draw = true, alpha = 1) {
+    for (let i = 0; i < n; i++) step();
+    if (draw) { ALPHA = alpha; drawFrame(); }
+  },
+};
+
+reset();
+state = window.RUN = LOGIC.newRun(); LOGIC.save.runs--; LOGIC.persist();
+scene = params.get('scene') || 'title';
+if (scene === 'play') UI.startRun();
+last = clock.now();
+if (params.get('manual') === '1') drawFrame();
+else { requestAnimationFrame(frame); setInterval(timer, 50); }
+</script>
+</body>
+</html>
